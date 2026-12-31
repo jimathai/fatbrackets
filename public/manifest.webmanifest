@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "FatBrackets",
+  "short_name": "FatBrackets",
+  "description": "Create, share and compete with brackets for anything.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101b35",
+  "theme_color": "#101b35",
+  "icons": [
+    { "src": "/icons/fatbrackets-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/fatbrackets-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/fatbrackets-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

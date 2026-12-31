@@ -1,0 +1,60 @@
+/* Bracket image import */
+.dashboardImageActions{display:flex;flex-direction:column;align-items:stretch;gap:9px;position:relative;z-index:1}
+.dashboardImageActions button{position:relative;z-index:1;background:var(--red);border:0;border-radius:9px;color:#fff;font-weight:850;font-size:12px;padding:15px 20px;box-shadow:0 10px 24px #ed4d4d44}
+.dashboardImageActions .dashboardImageImport{background:#ffffff14;color:#fff;border:1px solid #ffffff66;box-shadow:none}
+.imageImportMethods.methods{grid-template-columns:repeat(2,minmax(0,1fr))}
+.bracketImageImport{margin-top:14px;display:grid;gap:12px;color:#17213a;font-size:13px}
+.bracketImageDrop{display:flex;flex-direction:column;align-items:center;gap:9px;text-align:center;padding:24px 14px;border:2px dashed #cbd5e1;border-radius:12px;background:#f7f9fc;transition:border-color .15s,background .15s}
+.bracketImageDrop.dragging{border-color:#315b9d;background:#e8f0ff}
+.bracketImageDrop b{font-size:15px}
+.bracketImageImport p{margin:0;line-height:1.5;color:#64748b}
+.bracketImageImport button{border:1px solid #cbd5e1;border-radius:7px;background:white;color:#25436d;font-size:12px;font-weight:750;padding:8px 12px}
+.bracketImageImport button:disabled{opacity:.5;cursor:not-allowed}
+.bracketImageDrop small{font-size:11px;color:#64748b}
+.bracketImageProgress{background:#eef3f9;border-radius:9px;padding:12px;display:grid;gap:8px}
+.bracketImageProgress>div{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.bracketImageProgress progress{width:100%;accent-color:#315b9d}
+.bracketImageImport .bracketImageError{background:#fff1f1;border:1px solid #efc4c4;color:#9e3030;padding:10px;border-radius:8px}
+.bracketImagePreview{overflow:auto;max-height:480px;background:#f1f5f9;border:1px solid #dbe3ef;border-radius:8px}
+.bracketImageSource{position:relative;min-width:320px}
+.bracketImageSource img{display:block;width:100%;height:auto}
+.bracketImageSource .bracketImageMarker{position:absolute;min-height:3px;min-width:3px;padding:0;background:#ffe79a11;border:1px solid #cc8a12;border-radius:2px;outline-offset:2px}
+.bracketImageSource .bracketImageMarker.chosen{background:#36cb7c22;border:2px solid #11945a}
+.bracketImageSource .bracketImageMarker:hover,.bracketImageSource .bracketImageMarker:focus-visible{outline:2px solid #2563eb;z-index:1}
+.bracketImageReview{display:grid;gap:12px}
+.bracketImageReview h3{margin:0;font-size:15px}
+.bracketImageOptions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.bracketImageOptions label{display:grid;gap:6px;margin:0;font-size:12px;font-weight:700}
+.bracketImageOptions select{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:9px;color:#17213a;background:#fff}
+.bracketImageCount{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;background:#edf3f9;border-radius:8px}
+.bracketImageCount span{color:#64748b;font-size:11px}
+.bracketImageRows{display:grid;gap:5px;max-height:420px;overflow:auto}
+.bracketImageRow{display:grid;grid-template-columns:24px minmax(0,1fr) repeat(3,30px);gap:4px;align-items:center}
+.bracketImageRow:nth-child(4n+1),.bracketImageRow:nth-child(4n+2){background:#f1f5fa;border-radius:6px}
+.bracketImageRow>span{font-weight:750;color:#64748b;text-align:center}
+.bracketImageRow input{width:100%;min-width:0;border:1px solid #d8e0eb;border-radius:6px;padding:8px;font-size:13px;text-transform:none}
+.bracketImageRow button{padding:6px 0;font-size:13px}
+.bracketImageReviewActions{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap}
+.bracketImageReviewActions .bracketImageApply{background:#244b82;color:white;border-color:#244b82}
+.bracketImageImport .bracketImageNote{font-size:11px}
+@media(max-width:650px){.dashboardImageActions{width:100%}.dashboardImageActions button{width:100%}.bracketImageOptions{grid-template-columns:1fr}.bracketImageSource{min-width:420px}.bracketImageCount{align-items:flex-start;flex-direction:column}}
+
+.bracketImageTitle{display:grid;gap:6px;margin:0!important;font-size:12px;font-weight:700}.bracketImageTitle input{border:1px solid #cbd5e1;border-radius:8px;padding:9px;width:100%;color:#17213a;background:#fff}
+
+/* Enhanced OCR review */
+.bracketImageScanTools{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.bracketImageScanTools small{flex-basis:100%;color:#64748b;font-size:11px}
+.bracketImageScanTools .active{background:#e8effb;border-color:#3868ad}
+.bracketImageSource.selecting{cursor:crosshair;touch-action:none}
+.bracketImageSource.selecting img{pointer-events:none;user-select:none;-webkit-user-drag:none}
+.bracketImageSource.selecting .bracketImageMarker{pointer-events:none}
+.bracketImageSelection{position:absolute;border:2px dashed #2563eb;background:#2563eb22;pointer-events:none;z-index:2}
+.bracketImageSource .bracketImageMarker.uncertain{border:2px dashed #d97706;background:#f59e0b20}
+.bracketImageSource .bracketImageMarker:disabled{opacity:1}
+.bracketImageImport .bracketImageNotice{background:#eef6ff;border:1px solid #d0e3fa;padding:9px;border-radius:7px;color:#244b82}
+.bracketImageImport .bracketImageWarning{background:#fff7e6;border:1px solid #f4d38a;padding:9px;border-radius:7px;color:#92550d;font-size:12px}
+.bracketImageRow{grid-template-columns:24px minmax(0,1fr) 48px repeat(3,30px)}
+.bracketImageRow .bracketImageConfidence{font-size:10px;color:#47677b;font-weight:700;text-align:center}
+.bracketImageRow .bracketImageConfidence.low{color:#9a550a;background:#fff0c9;border-radius:5px;padding:5px 1px}
+.bracketImageRow.needsReview input{border-color:#e1ab54;background:#fffdf8}
+@media(max-width:480px){.bracketImageRow{grid-template-columns:18px minmax(0,1fr) 38px repeat(3,25px);gap:3px}.bracketImageRow .bracketImageConfidence{font-size:9px}}

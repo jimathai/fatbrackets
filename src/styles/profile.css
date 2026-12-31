@@ -1,0 +1,42 @@
+/* Keep the profile layout in document flow; only actual drawers are fixed. */
+.profilePage .profileHero { grid-template-columns: auto minmax(0,1fr); grid-template-rows:auto; grid-auto-rows:auto; }
+.profileHero h1,.profileHero p,.profileSectionHeading>span {overflow-wrap:anywhere}
+.profilePage .profileLayout {align-items:start;grid-template-columns:minmax(0,1fr) minmax(180px,260px)}
+.profilePage .profileStats {position:static;inset:auto;width:auto;padding:0;background:none;box-shadow:none;overflow:visible;align-content:start;min-width:0}
+.profilePage .profileStats article {min-height:84px;align-content:center;gap:5px}
+.profilePage .profileStats span {font-size:12px}
+.profilePage .profileEditor {min-width:0}
+.profileFields {border:none;margin:0;padding:0;min-width:0}
+.profileEditor label {font-size:11px}
+.profileEditor input,.profileEditor textarea {font-size:14px;min-width:0}
+.profileSectionHeading>span {font-size:11px;text-align:right}
+.profileSaveBar {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;margin-top:6px;border-top:1px solid #dce3ed}
+.profileSaveBar button {border:1px solid #24568a;border-radius:9px;background:#24568a;color:white;padding:11px 20px;font-weight:800;font-size:13px;min-height:40px}
+.profileSaveBar button:disabled,.profileAvatarActions button:disabled {opacity:.55;cursor:not-allowed}
+.profileSaveStatus,.profileSaveError {display:grid;gap:4px;font-size:12px;color:#24734c;font-weight:700;overflow-wrap:anywhere;min-width:0}
+.profileSaveError,.profileError {color:#a52e36;background:#fff0f0}
+.profileError button {margin-left:8px;border:1px solid #dca0a5;border-radius:6px;background:white;color:#a52e36;padding:5px 9px}
+.profileUnsaved {color:#876208}
+.cropSaveError {padding:12px;border:1px solid #e7a4a4;border-radius:8px;background:#fff1f1;color:#a52e36;font-size:13px;overflow-wrap:anywhere}
+.profilePage .profileBracketGrid {grid-template-columns:repeat(auto-fill,minmax(min(100%,270px),1fr));gap:14px}
+.profilePage .profileBracketGrid article.tournamentCard {display:flex;flex-direction:column;gap:0;padding:14px!important;background:#fff;min-width:0}
+.profilePage .profileBracketGrid .galleryPreview {margin-bottom:10px}
+.profilePage .profileBracketGrid h3 {font-size:17px;margin:10px 0;overflow-wrap:anywhere}
+.profilePage .profileBracketGrid .cardMeta {font-size:11px}
+.profilePage .profileBracketActions {display:flex;gap:8px;margin-top:auto;padding-top:14px}
+.profilePage .profileBracketActions button {flex:1;min-width:0;font-size:12px;height:auto;min-height:38px}
+@media(max-width:900px) {
+ .profilePage .profileLayout {grid-template-columns:minmax(0,1fr)}
+ .profilePage .profileStats {grid-template-columns:repeat(3,minmax(0,1fr))}
+ .profilePage .profileStats article {padding:12px}
+}
+@media(max-width:620px) {
+ .profilePage .profileHero {grid-template-columns:minmax(0,1fr)}
+ .profilePage .profileEditor {padding:15px}
+ .profilePage .profileStats article {padding:10px}
+ .profilePage .profileStats b {font-size:23px}
+ .profilePage .profileStats span {font-size:10px}
+ .profileSaveBar button {width:100%}
+ .profileSectionHeading {align-items:flex-start;flex-wrap:wrap}
+ .profileSectionHeading>span {text-align:left}
+}

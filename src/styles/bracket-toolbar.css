@@ -1,0 +1,117 @@
+/* Shared bracket command bar. Keep layout selection, secondary actions and
+   the primary save/submit action visually separate in every view. */
+.bracketWorkspaceHeading.canvasHeading{
+  display:grid!important;
+  grid-template-columns:minmax(150px,1fr) auto;
+  align-items:center;gap:16px;
+  width:100%;max-width:none;min-height:58px;
+}
+.bracketWorkspaceHeading .canvasTitle{min-width:0}
+.bracketWorkspaceHeading .canvasTitle h1{font-size:clamp(22px,2.4vw,30px)}
+.bracketWorkspaceHeading .bracketByline{max-width:100%}
+.bracketWorkspaceHeading .bracketByline p{font-size:11px;line-height:1.3}
+.bracketToolRail{
+  display:flex;align-items:center;justify-content:flex-end;gap:9px;
+  min-width:0;max-width:100%;padding:5px;
+  border:1px solid #34435d;border-radius:12px;background:#142039;
+}
+.bracketModeGroup{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;
+  background:#0c1629;border:1px solid #30415d;border-radius:8px;padding:3px;
+  align-self:stretch;flex:none;
+}
+.bracketModeGroup button{
+  min-height:32px;padding:0 10px;white-space:nowrap;border-radius:5px;
+  border:1px solid transparent;background:transparent;color:#aebed5;
+  font-family:inherit;font-size:12px;font-weight:750;line-height:1;
+}
+.bracketModeGroup button[aria-pressed=true]{color:#182b47;background:#ecf3ff;border-color:#ffffff;box-shadow:0 1px 4px #03071244}
+.bracketModeGroup button:not([aria-pressed=true]):hover{background:#263854;color:#fff}
+.bracketToolGroup,.bracketToolSave{display:flex;align-items:center;min-width:0;gap:5px}
+.bracketToolGroup{flex:none;border-left:1px solid #34435d;padding-left:9px}
+.bracketToolSave{border-left:1px solid #34435d;padding-left:9px;flex:none;gap:9px}
+.bracketToolButton{
+  min-height:34px;display:inline-flex;align-items:center;justify-content:center;
+  padding:0 11px;white-space:nowrap;border:1px solid #40516e;border-radius:7px;
+  background:#1b2a43;color:#edf3fc;font-family:inherit;font-size:12px;font-weight:750;line-height:1.1;
+}
+.bracketToolButton:hover{background:#2a3b58;border-color:#5b7194}
+.bracketToolDanger{color:#f0a2a8;background:transparent;border-color:#74414e}
+.bracketToolDanger:hover{background:#392431;border-color:#b6636d}
+.bracketToolPrimary{color:white;background:#dc4246;border-color:#e95659;min-width:93px}
+.bracketToolPrimary:hover{background:#ba333b;border-color:#ed666a}
+.bracketToolStatus{display:inline-flex;align-items:center;white-space:nowrap;font-size:11px;font-weight:650;color:#aebcd1}
+.bracketWorkspaceHeading .bracketToolStatus .saveStatus{display:inline;color:#adc0d7;font-size:10px;line-height:1.25}
+.bracketWorkspaceHeading .bracketToolStatus .saveStatus.saved{color:#94d7b5}
+.bracketWorkspaceHeading .bracketToolStatus .saveStatus.idle{color:#f4c477}
+.bracketWorkspaceHeading .bracketToolStatus .saveStatus.error{color:#f6a0a4}
+.bracketToolRail button:focus-visible{outline:2px solid #90bafa;outline-offset:2px}
+/* The standalone canvas keeps just its automatic-next control. Don't reserve
+   a second grid cell (the embedded competition canvas retains its selector). */
+.canvasOverlayNav.canvasNextOnly{display:flex;right:auto;max-width:calc(100% - 14px)}
+.canvasOverlayNav.canvasNextOnly .nextMatchupButton{width:auto;max-width:100%;white-space:nowrap;padding-inline:12px}
+@media(max-width:1080px){
+  .bracketWorkspaceHeading.canvasHeading{grid-template-columns:minmax(0,1fr);gap:8px}
+  .bracketToolRail{width:100%;justify-content:space-between;flex-wrap:wrap}
+  .bracketToolGroup{flex:1 0 auto;justify-content:flex-start}
+  .bracketToolSave{margin-left:auto}
+}
+@media(max-width:680px){
+  .bracketWorkspaceHeading.canvasHeading{gap:6px}
+  .bracketWorkspaceHeading .canvasTitle h1{font-size:23px}
+  .bracketToolRail{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:5px;border-radius:10px}
+  .bracketModeGroup{width:100%}
+  .bracketModeGroup button{min-height:34px;font-size:12px}
+  .bracketToolGroup{display:flex;gap:5px;border:0;padding:0}
+  .bracketToolGroup .bracketToolButton{flex:1;min-width:0;padding-inline:5px}
+  .bracketToolSave{margin:0;border-left:0;border-top:1px solid #34435d;padding:5px 0 0;gap:10px}
+  .bracketToolSave .bracketToolPrimary{flex:1;min-width:0}
+  .bracketToolButton{min-height:36px;font-size:11px}
+  .bracketToolStatus{flex:none}
+}
+
+/* Owner picks save automatically. Match the two button groups visually and
+   reserve the middle for the server-confirmed save state (or a retry). */
+.bracketToolRail.ownerAutoSave{gap:10px}
+.ownerAutoSave .bracketToolGroup{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-self:stretch;
+  background:#0c1629;border:1px solid #30415d;border-radius:8px;padding:3px;
+  gap:2px;flex:none
+}
+.ownerAutoSave .bracketToolGroup .bracketToolButton{
+  min-height:32px;border:1px solid transparent;background:transparent;
+  border-radius:5px;padding:0 10px;color:#b8c7db
+}
+.ownerAutoSave .bracketToolGroup .bracketToolButton:hover{background:#263854;color:#fff}
+.ownerAutoSave .bracketToolGroup .bracketToolDanger{color:#f0a2a8}
+.ownerAutoSave .bracketToolGroup .bracketToolDanger:hover{background:#392431;color:#ffd8dc}
+.bracketAutoStatus{min-width:78px;display:flex;align-items:center;justify-content:center;gap:5px;padding-inline:4px;flex-wrap:wrap}
+.bracketWorkspaceHeading .bracketAutoStatus .saveStatus{font-size:11px;font-weight:750}
+.bracketRetryButton{border:1px solid #74414e;border-radius:5px;background:#392431;color:#ffd8dc;font-size:11px;font-weight:750;padding:5px 7px}
+@media(max-width:680px){
+  .bracketToolRail.ownerAutoSave{grid-template-columns:minmax(65px,auto) minmax(0,1fr);gap:5px}
+  .ownerAutoSave .bracketModeGroup{grid-column:1/-1}
+  .ownerAutoSave .bracketToolGroup{width:100%;gap:2px;grid-template-columns:.85fr 1.35fr .8fr}
+  .ownerAutoSave .bracketToolGroup .bracketToolButton{padding:0 3px;min-height:34px;font-size:11px}
+  .bracketAutoStatus{min-width:0;gap:3px;padding:0}
+  .bracketWorkspaceHeading .bracketAutoStatus .saveStatus{font-size:10px}
+}
+
+/* The live workspace occupies the actual window, including the app header.
+   Let the fixed views scroll internally only when their content cannot fit. */
+.liveBracketWorkspace{
+  display:flex;flex-direction:column;height:100vh;height:100dvh;min-height:0;overflow:hidden
+}
+.liveBracketWorkspace>.appHeader{flex:none}
+.liveBracketWorkspace>.canvasPage{
+  flex:1 1 0;min-height:0;height:auto;width:100%;overflow:hidden;
+  grid-template-rows:auto minmax(0,1fr)
+}
+.liveBracketWorkspace .duelView{
+  min-height:0;overflow:auto;overscroll-behavior:contain;place-items:safe center;
+  container-type:size
+}
+.liveBracketWorkspace .duelPhoto{height:clamp(110px,38cqh,320px)}
+@media(max-width:720px){
+  .liveBracketWorkspace .duelPhoto{height:clamp(100px,29cqh,200px)}
+}

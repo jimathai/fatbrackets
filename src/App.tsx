@@ -1,14 +1,28 @@
 "use client";
 
 import type { Session } from "@supabase/supabase-js";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { supabase } from "./lib/supabase";
+import { PickAutosave, type PickSaveStatus } from "./lib/pickAutosave";
+import AdminImageLibrary from "./AdminImageLibrary";
+import BracketImageImporter from "./BracketImageImporter";
+import CompetitionManager, { CompetitionDiscovery, type CompetitionCanvasProps } from "./CompetitionManager";
+import BracketCardPreview from "./BracketCardPreview";
+import MatchupView from "./MatchupView";
+import RegionalView from "./RegionalView";
+import { stageForMatch, firstStageMatch, type MatchFocus } from "./lib/bracketFocus";
 import { processContestantImage, processCroppedContestantImage } from "./lib/imageProcessing";
 import type { ProcessedImage } from "./lib/imageProcessing";
 import "./styles/globals.css";
 import "./styles/auth.css";
 import "./styles/product.css";
+import "./styles/competitions.css";
+import "./styles/navigation-refresh.css";
+import "./styles/matchup-view.css";
+import "./styles/regional-view.css";
+import "./styles/bracket-toolbar.css";
+import "./styles/profile.css";
 
 const sizes = [4, 8, 16, 32, 64];
 const premiumSize = 128;
@@ -17,7 +31,7 @@ const primaryTags = ["Music", "Movies & TV", "Sports", "Food", "Games", "People"
 const nextMatchupModeKey = "fatbrackets:next-matchup-mode";
 const lastBracketKey = "fatbrackets:last-open-bracket";
 
-type View = "dashboard" | "explore" | "builder" | "manage" | "bracket" | "admin" | "profile" | "public-profile";
+type View = "dashboard" | "explore" | "builder" | "manage" | "bracket" | "admin" | "image-library" | "profile" | "public-profile" | "competitions";
 type SaveState = "idle" | "saving" | "saved" | "error";
 type UserProfile = {
   id: string;
@@ -28,6 +42,12 @@ type UserProfile = {
   bio: string;
   avatar_url: string;
 };
+function normalizeProfile(id: string, data?: Partial<UserProfile> | null): UserProfile {
+  return { id, display_name: data?.display_name ?? "", first_name: data?.first_name ?? "", last_name: data?.last_name ?? "", location: data?.location ?? "", bio: data?.bio ?? "", avatar_url: data?.avatar_url ?? "" };
+}
+function messageFromError(error: unknown, fallback: string): string {
+  return error && typeof error === "object" && "message" in error && typeof error.message === "string" ? error.message : fallback;
+}
 type BracketSubmission = {
   id?: string;
   tournament_id: string;
@@ -72,9 +92,8 @@ type ImportedEntry = {
 };
 type ImageUploadPayload = File | { processed: ProcessedImage; label: string };
 type WinnerMap = Record<string, string>;
-type PlayMode = "manual" | "voting" | "random";
 type SeedingStyle = "regional" | "overall" | "seedless";
-type EntryMethod = "manual" | "paste" | "upload";
+type EntryMethod = "manual" | "paste" | "upload" | "image";
 
 
 type BracketTheme = {
@@ -140,7 +159,7 @@ const defaultAppSettings: AppSettings = {
   momentumSensitivity: 1,
   defaultZoom: 0.82,
   minimumZoom: 0.22,
-  maximumZoom: 1.35,
+  maximumZoom: 1.75,
   matchupHoverScale: 1.06,
   doubleTapZoomPercent: 35,
   canvasBackgroundColor: "#0a1428",
@@ -359,8 +378,23 @@ function roundedRect(context: CanvasRenderingContext2D, x: number, y: number, wi
   context.closePath();
 }
 
+async function filterSocialPreviewImages(contestants: Contestant[]) {
+  const ids = [...new Set(contestants.flatMap(entry => entry.imageAssetId ? [entry.imageAssetId] : []))];
+  const urls = [...new Set(contestants.flatMap(entry => entry.imageUrl ? [entry.imageUrl] : []))];
+  if (!ids.length && !urls.length) return { entries: contestants, unavailable: false };
+  const { data, error } = await supabase.rpc("social_preview_blocked_images", { p_ids: ids, p_urls: urls });
+  // Fail closed: no photos in a newly generated image if visibility cannot be checked.
+  if (error || !Array.isArray(data)) return { entries: contestants.map(entry => ({ ...entry, imageUrl: "" })), unavailable: true };
+  const blocked = data as Array<{ id: string | null; public_url: string | null }>;
+  const blockedIds = new Set(blocked.map(row => row.id));
+  const blockedUrls = new Set(blocked.map(row => row.public_url));
+  return { entries: contestants.map(entry =>
+    (entry.imageAssetId && blockedIds.has(entry.imageAssetId)) || blockedUrls.has(entry.imageUrl)
+      ? { ...entry, imageUrl: "" } : entry), unavailable: false };
+}
+
 async function createBracketShareImage(options: {
-  name: string; creator: string; contestants: Contestant[]; winners: WinnerMap; size: number; theme: BracketTheme; layout: ShareLayout; format: ShareFormat; showImages: boolean;
+  name: string; creator: string; contestants: Contestant[]; winners: WinnerMap; size: number; theme: BracketTheme; layout: ShareLayout; format: ShareFormat; showImages: boolean; showSeeds: boolean; showCreator: boolean; seedingStyle: SeedingStyle;
 }) {
   const { width, height } = shareDimensions(options.format);
   const canvas = document.createElement("canvas");
@@ -377,8 +411,10 @@ async function createBracketShareImage(options: {
 
   ctx.fillStyle = "#f6f8fb"; ctx.font = `800 ${options.format === "square" ? 48 : 40}px Arial, sans-serif`;
   ctx.fillText(options.name || "FatBrackets", 48, 64);
-  ctx.fillStyle = "#aebbd0"; ctx.font = "600 18px Arial, sans-serif";
-  ctx.fillText(options.creator ? `by ${options.creator}` : "FatBrackets", 50, 92);
+  if (options.showCreator) {
+    ctx.fillStyle = "#aebbd0"; ctx.font = "600 18px Arial, sans-serif";
+    ctx.fillText(options.creator ? `by ${options.creator}` : "FatBrackets", 50, 92);
+  }
   ctx.textAlign = "right"; ctx.fillStyle = "#ef4444"; ctx.font = "900 22px Arial, sans-serif"; ctx.fillText("FATBRACKETS", width - 48, 62); ctx.textAlign = "left";
 
   const filled = options.contestants.filter((entry) => entry.name.trim()).sort((a,b) => a.seed-b.seed);
@@ -398,16 +434,62 @@ async function createBracketShareImage(options: {
       const d = Math.min(h - 8, 42); ctx.save(); roundedRect(ctx, x + 6, y + 4, d, d, options.theme.imageShape === "circle" ? d/2 : options.theme.imageShape === "square" ? 0 : 8); ctx.clip();
       const s = Math.min(img.naturalWidth, img.naturalHeight); ctx.drawImage(img, (img.naturalWidth-s)/2, (img.naturalHeight-s)/2, s, s, x+6, y+4, d, d); ctx.restore(); textX = x + d + 14;
     }
+    const seedText = options.showSeeds && options.seedingStyle !== "seedless" ? `${displayedSeed(entry, options.size, options.seedingStyle)}  ` : "";
     ctx.fillStyle = "#f8fafc"; ctx.font = `800 ${Math.max(10, Math.min(18, h*.34))}px Arial, sans-serif`;
-    const maxChars = Math.max(9, Math.floor((w-(textX-x)-12)/8)); const label = entry.name.length > maxChars ? entry.name.slice(0,maxChars-1)+"…" : entry.name; ctx.fillText(label, textX, y + h*.58);
+    const rawLabel = `${seedText}${entry.name}`;
+    const maxChars = Math.max(9, Math.floor((w-(textX-x)-12)/8)); const label = rawLabel.length > maxChars ? rawLabel.slice(0,maxChars-1)+"…" : rawLabel; ctx.fillText(label, textX, y + h*.58);
   };
 
   if (options.layout === "spotlight") {
-    const picks = filled.slice(0, 8);
-    const cardW = options.format === "square" ? 450 : 250; const cardH = options.format === "square" ? 104 : 88;
-    const cols = options.format === "square" ? 2 : 4; const gap = 18; const startY = options.format === "square" ? 190 : 165;
-    picks.forEach((entry, index) => { const col=index%cols,row=Math.floor(index/cols); const total=cols*cardW+(cols-1)*gap; const x=(width-total)/2+col*(cardW+gap); drawEntry(entry,x,startY+row*(cardH+18),cardW,cardH,entry.id===championId); });
-    if (champion) { ctx.textAlign="center"; ctx.fillStyle="#fff"; ctx.font=`900 ${options.format === "square" ? 42 : 32}px Arial, sans-serif`; ctx.fillText(`Champion: ${champion.name}`,width/2,height-(options.format === "square" ? 150 : 96)); ctx.textAlign="left"; }
+    const hero = champion || filled[0] || null;
+    const featured = filled.filter((entry) => entry.id !== hero?.id).slice(0, options.format === "square" ? 6 : 4);
+    const heroX = options.format === "square" ? 70 : 64;
+    const heroY = options.format === "square" ? 170 : 150;
+    const heroW = options.format === "square" ? width - 140 : 430;
+    const heroH = options.format === "square" ? 360 : 340;
+
+    ctx.fillStyle = "rgba(255,255,255,.035)";
+    roundedRect(ctx, heroX, heroY, heroW, heroH, 26); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.12)"; ctx.lineWidth = 1; ctx.stroke();
+
+    if (hero) {
+      const heroImg = hero.imageUrl ? imageCache.get(hero.imageUrl) : null;
+      if (options.showImages && heroImg) {
+        const imageSize = options.format === "square" ? 230 : 215;
+        const imageX = heroX + (heroW - imageSize) / 2;
+        const imageY = heroY + 28;
+        ctx.save(); roundedRect(ctx, imageX, imageY, imageSize, imageSize, options.theme.imageShape === "circle" ? imageSize / 2 : 24); ctx.clip();
+        const s = Math.min(heroImg.naturalWidth, heroImg.naturalHeight);
+        ctx.drawImage(heroImg, (heroImg.naturalWidth-s)/2, (heroImg.naturalHeight-s)/2, s, s, imageX, imageY, imageSize, imageSize); ctx.restore();
+      }
+      ctx.textAlign = "center";
+      ctx.fillStyle = options.theme.winnerMarkColor || "#ef4444";
+      ctx.font = `900 ${options.format === "square" ? 18 : 16}px Arial, sans-serif`;
+      ctx.fillText(champion ? "CURRENT CHAMPION" : "FEATURED ENTRY", heroX + heroW / 2, heroY + heroH - 82);
+      ctx.fillStyle = "#fff";
+      ctx.font = `900 ${options.format === "square" ? 36 : 32}px Arial, sans-serif`;
+      ctx.fillText(hero.name, heroX + heroW / 2, heroY + heroH - 42);
+      ctx.textAlign = "left";
+    }
+
+    const listX = options.format === "square" ? 70 : 535;
+    const listY = options.format === "square" ? 560 : 150;
+    const listW = options.format === "square" ? width - 140 : width - listX - 64;
+    const listCardH = options.format === "square" ? 76 : 72;
+    const listGap = options.format === "square" ? 12 : 14;
+    const cols = options.format === "square" ? 2 : 1;
+    const colGap = 14;
+    const cardW = cols === 1 ? listW : (listW - colGap) / 2;
+    featured.forEach((entry, index) => {
+      const col = index % cols; const row = Math.floor(index / cols);
+      drawEntry(entry, listX + col * (cardW + colGap), listY + row * (listCardH + listGap), cardW, listCardH, entry.id === championId);
+    });
+
+    ctx.fillStyle = "#f8fafc"; ctx.font = `900 ${options.format === "square" ? 31 : 26}px Arial, sans-serif`;
+    const promoY = options.format === "square" ? height - 125 : height - 94;
+    ctx.fillText(`${filled.length} entries. One bracket.`, options.format === "square" ? 70 : 535, promoY);
+    ctx.fillStyle = "#aebbd0"; ctx.font = `700 ${options.format === "square" ? 18 : 16}px Arial, sans-serif`;
+    ctx.fillText("Fill it out, remix it, and share your picks on FatBrackets.", options.format === "square" ? 70 : 535, promoY + 30);
   } else {
     const contestantById = new Map(options.contestants.filter((entry) => entry.id).map((entry) => [entry.id as string, entry]));
     const rounds = Math.log2(options.size);
@@ -520,7 +602,9 @@ async function createBracketShareImage(options: {
         ctx.font = `800 ${fontSize}px Arial, sans-serif`;
         const room = cardWidth - (textX - x) - 7;
         const chars = Math.max(5, Math.floor(room / Math.max(5, fontSize * .58)));
-        const label = entry.name.length > chars ? entry.name.slice(0, Math.max(1, chars - 1)) + "…" : entry.name;
+        const seedText = options.showSeeds && options.seedingStyle !== "seedless" ? `${displayedSeed(entry, options.size, options.seedingStyle)} ` : "";
+        const rawLabel = `${seedText}${entry.name}`;
+        const label = rawLabel.length > chars ? rawLabel.slice(0, Math.max(1, chars - 1)) + "…" : rawLabel;
         ctx.fillText(label, textX, rowTop + rowHeight * .63);
       });
     };
@@ -578,7 +662,9 @@ async function createBracketShareImage(options: {
       if (entry.id === finalWinnerId) { ctx.fillStyle = options.theme.selectedCardBackground || "#7f1d1d"; ctx.fillRect(finalX + 1, y + 1, finalWidth - 2, finalRow - 2); }
       ctx.fillStyle = "#fff"; ctx.font = `800 ${Math.max(9, Math.min(13, finalRow * .34))}px Arial, sans-serif`;
       const maxChars = Math.max(7, Math.floor((finalWidth - 16) / 7.2));
-      const label = entry.name.length > maxChars ? entry.name.slice(0, maxChars - 1) + "…" : entry.name;
+      const seedText = options.showSeeds && options.seedingStyle !== "seedless" ? `${displayedSeed(entry, options.size, options.seedingStyle)} ` : "";
+      const rawLabel = `${seedText}${entry.name}`;
+      const label = rawLabel.length > maxChars ? rawLabel.slice(0, maxChars - 1) + "…" : rawLabel;
       ctx.fillText(label, finalX + 8, y + finalRow * .62);
     });
 
@@ -600,9 +686,11 @@ async function createBracketShareImage(options: {
 
 export default function Home() {
   const [session, setSession] = useState<Session | null>(null);
-  const [view, setView] = useState<View>("dashboard");
+  const [imageAdminId, setImageAdminId] = useState<string | null>(null);
+  const [view, setView] = useState<View>("explore");
   const [viewHistory, setViewHistory] = useState<View[]>([]);
   const [loading, setLoading] = useState(true);
+  const [exploreLoading, setExploreLoading] = useState(true);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [publicBrackets, setPublicBrackets] = useState<Tournament[]>([]);
   const [tournamentId, setTournamentId] = useState<string | null>(null);
@@ -610,7 +698,6 @@ export default function Home() {
   const [tournamentName, setTournamentName] = useState("");
   const [size, setSize] = useState(16);
   const [contestants, setContestants] = useState<Contestant[]>(blankContestants(16));
-  const [playMode, setPlayMode] = useState<PlayMode>("manual");
   const [tags, setTags] = useState<string[]>(["Undefined"]);
   const [visibility, setVisibility] = useState<"private" | "public">("private");
   const [seedingStyle, setSeedingStyle] = useState<SeedingStyle>("regional");
@@ -618,6 +705,33 @@ export default function Home() {
   const [winners, setWinners] = useState<WinnerMap>({});
   const [selectedSeed, setSelectedSeed] = useState<number | null>(null);
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  const [pickSaveStates, setPickSaveStates] = useState<Record<string, PickSaveStatus>>({});
+  const pickQueueRef = useRef<PickAutosave | null>(null);
+  if (!pickQueueRef.current) pickQueueRef.current = new PickAutosave((key, state) =>
+    setPickSaveStates(previous => ({ ...previous, [key]: state })));
+  const pickQueue = pickQueueRef.current;
+  const pickKey = session && tournamentId && activeTournament?.owner_id === session.user.id
+    ? `${session.user.id}:${tournamentId}` : null;
+  const latestWinnersRef = useRef(winners);
+  useEffect(() => { latestWinnersRef.current = winners; }, [winners]);
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (pickQueue.dirty()) { event.preventDefault(); event.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pickQueue]);
+
+  // Let an in-flight save finish before leaving or signing out. On failure,
+  // stay on the bracket so the owner can retry without losing their picks.
+  function afterPickSaves(action: () => void) {
+    if (!pickKey || !pickQueue.dirty(pickKey)) { action(); return; }
+    void pickQueue.wait(pickKey).then(ok => {
+      if (ok) action();
+      else window.alert("Your latest picks have not been saved. Use Retry before leaving this bracket.");
+    });
+  }
+
   const [search, setSearch] = useState("");
   const [authOpen, setAuthOpen] = useState(false);
   const [email, setEmail] = useState("");
@@ -627,6 +741,7 @@ export default function Home() {
   const [appSettings, setAppSettings] = useState<AppSettings>(loadAppSettings);
   const [bracketTheme, setBracketTheme] = useState<BracketTheme>(defaultBracketTheme);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profileLoadError, setProfileLoadError] = useState("");
   const [favoriteIds, setFavoriteIds] = useState<string[]>([]);
   const [favoriteBrackets, setFavoriteBrackets] = useState<Tournament[]>([]);
   const [publicProfile, setPublicProfile] = useState<UserProfile | null>(null);
@@ -637,22 +752,37 @@ export default function Home() {
   const [submissionState, setSubmissionState] = useState<SaveState>("idle");
   const [recentSubmissions, setRecentSubmissions] = useState<Array<BracketSubmission & { tournaments?: Tournament | Tournament[] | null }>>([]);
   const sharedRouteHandledRef = useRef(false);
+  const [competitionId, setCompetitionId] = useState<string | null>(null);
+  const [competitionSource, setCompetitionSource] = useState<string | null>(null);
+  const [competitionVisit, setCompetitionVisit] = useState(0);
+  const [competitionCreate, setCompetitionCreate] = useState(false);
+  const [profileTab, setProfileTab] = useState<"profile" | "favorites">("profile");
+  function openCompetitions(id: string | null = null, source: string | null = null, create = false) {
+    setCompetitionId(id); setCompetitionSource(source); setCompetitionCreate(create || Boolean(source)); setCompetitionVisit(v => v + 1);
+    navigate("competitions");
+  }
 
   function navigate(nextView: View, options?: { replace?: boolean }) {
     if (nextView === view) return;
-    if (!options?.replace) setViewHistory((history) => [...history, view].slice(-30));
-    setView(nextView);
+    const change = () => {
+      if (!options?.replace) setViewHistory((history) => [...history, view].slice(-30));
+      setView(nextView);
+    };
+    if (view === "bracket") afterPickSaves(change);
+    else change();
   }
 
   function goBack() {
-    setViewHistory((history) => {
+    const change = () => setViewHistory((history) => {
       if (!history.length) return history;
       const previous = history[history.length - 1];
       setView(previous);
       if (previous === "dashboard") loadDashboard();
-      if (previous === "explore") loadExplore();
+
       return history.slice(0, -1);
     });
+    if (view === "bracket") afterPickSaves(change);
+    else change();
   }
 
   useEffect(() => {
@@ -668,13 +798,32 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const id = session?.user.id;
+    setImageAdminId(null);
+    if (id) void supabase.rpc("is_image_library_admin").then(({ data, error }) => {
+      if (!cancelled && !error && data === true) setImageAdminId(id);
+    });
+    return () => { cancelled = true; };
+  }, [session?.user.id]);
+
+  useEffect(() => {
     if (session) { loadDashboard(); loadProfile(); loadFavorites(); loadRecentSubmissions(); }
     else { setProfile(null); setFavoriteIds([]); setFavoriteBrackets([]); }
   }, [session]);
 
+  useEffect(() => { if (view === "explore") void loadExplore(); }, [view, session?.user.id]);
+
   useEffect(() => {
     if (sharedRouteHandledRef.current) return;
-    const key = new URLSearchParams(window.location.search).get("bracket");
+    const params = new URLSearchParams(window.location.search);
+    const competition = params.get("competition");
+    if (competition) {
+      sharedRouteHandledRef.current = true;
+      openCompetitions(competition);
+      return;
+    }
+    const key = params.get("bracket");
     if (!key) return;
     sharedRouteHandledRef.current = true;
     (async () => {
@@ -693,9 +842,9 @@ export default function Home() {
 
   async function loadProfile() {
     if (!session) return;
-    const { data } = await supabase.from("profiles").select("id,display_name,first_name,last_name,location,bio,avatar_url").eq("id", session.user.id).maybeSingle();
-    const fallback = { id: session.user.id, display_name: "", first_name: "", last_name: "", location: "", bio: "", avatar_url: "" };
-    setProfile({ ...fallback, ...(data ?? {}) } as UserProfile);
+    const { data, error } = await supabase.from("profiles").select("id,display_name,first_name,last_name,location,bio,avatar_url").eq("id", session.user.id).maybeSingle();
+    setProfileLoadError(error ? messageFromError(error, "Could not load profile.") : "");
+    if (!error || profile?.id !== session.user.id) setProfile(normalizeProfile(session.user.id, data));
   }
 
   async function loadFavorites() {
@@ -714,12 +863,14 @@ export default function Home() {
   }
 
   async function saveProfile(next: UserProfile) {
-    if (!session) return;
+    if (!session || session.user.id !== next.id) throw new Error("Please sign in again.");
     const displayName = next.display_name.trim() || [next.first_name, next.last_name].filter(Boolean).join(" ").trim();
     const payload = { ...next, id: session.user.id, display_name: displayName, updated_at: new Date().toISOString() };
-    const { error } = await supabase.from("profiles").upsert(payload);
+    const { data, error } = await supabase.from("profiles").upsert(payload, { onConflict: "id" }).select("id,display_name,first_name,last_name,location,bio,avatar_url").single();
     if (error) throw error;
-    setProfile({ ...next, display_name: displayName });
+    const saved = normalizeProfile(session.user.id, data);
+    setProfile(saved);
+    return saved;
   }
 
   async function loadRecentSubmissions() {
@@ -743,14 +894,16 @@ export default function Home() {
   }
 
   async function uploadProfileAvatar(source: ImageUploadPayload) {
-    if (!session) return;
+    if (!session) throw new Error("Please sign in again.");
     const processed = source instanceof File ? await processContestantImage(source) : source.processed;
     const path = `${session.user.id}/${processed.hash}.webp`;
     const { error: uploadError } = await supabase.storage.from("profile-avatars").upload(path, processed.blob, { contentType: "image/webp", cacheControl: "31536000", upsert: true });
     if (uploadError) throw uploadError;
     const { data } = supabase.storage.from("profile-avatars").getPublicUrl(path);
-    const next = { ...(profile ?? { id: session.user.id, display_name: "", first_name: "", last_name: "", location: "", bio: "", avatar_url: "" }), avatar_url: data.publicUrl };
-    await saveProfile(next);
+    // Persist only the avatar, never an older copy of the user's editable details.
+    const { error } = await supabase.from("profiles").upsert({ id: session.user.id, avatar_url: data.publicUrl, updated_at: new Date().toISOString() }, { onConflict: "id", defaultToNull: false }).select("id").single();
+    if (error) throw error;
+    setProfile(current => current?.id === session.user.id ? { ...current, avatar_url: data.publicUrl } : current);
     return data.publicUrl;
   }
 
@@ -766,7 +919,7 @@ export default function Home() {
   }
 
   async function loadExplore() {
-    setLoading(true);
+    setExploreLoading(true);
     const { data } = await supabase
       .from("tournaments")
       .select("id,owner_id,name,slug,bracket_size,status,visibility,tags,voting_enabled,updated_at,cloned_from_id,cloned_from_name,theme_json")
@@ -775,16 +928,18 @@ export default function Home() {
       .order("updated_at", { ascending: false })
       .limit(12);
     setPublicBrackets((data ?? []) as Tournament[]);
-    setLoading(false);
+    setExploreLoading(false);
   }
 
-  function newTournament() {
+  const [builderImageStart, setBuilderImageStart] = useState(false);
+
+  function newTournament(importImage = false) {
+    setBuilderImageStart(importImage === true);
     setTournamentId(null);
     setActiveTournament(null);
     setTournamentName("");
     setSize(16);
     setContestants(blankContestants(16));
-    setPlayMode("manual");
     setTags(["Undefined"]);
     setVisibility("private");
     setSeedingStyle("regional");
@@ -797,6 +952,13 @@ export default function Home() {
   }
 
   async function openTournament(tournament: Tournament, targetView: "manage" | "bracket" = "manage") {
+    const requestedKey = session && tournament.owner_id === session.user.id ? `${session.user.id}:${tournament.id}` : null;
+    for (const key of new Set([pickKey, requestedKey])) {
+      if (key && pickQueue.dirty(key) && !await pickQueue.wait(key)) {
+        window.alert("Your latest picks have not been saved. Retry the save before opening another bracket.");
+        return;
+      }
+    }
     const previousBracketId = window.localStorage.getItem(lastBracketKey);
     if (previousBracketId && previousBracketId !== tournament.id) {
       window.localStorage.setItem(nextMatchupModeKey, "false");
@@ -835,7 +997,6 @@ export default function Home() {
     setBracketTheme({ ...defaultBracketTheme, ...(tournament.theme_json ?? {}) });
     setTournamentName(tournament.name);
     setSize(tournament.bracket_size);
-    setPlayMode(tournament.voting_enabled ? "voting" : "manual");
     setTags(tournament.tags?.length ? tournament.tags : ["Undefined"]);
     setVisibility(tournament.visibility === "public" ? "public" : "private");
     const storedRegions = window.localStorage.getItem(`fatbrackets:regions:${tournament.id}`);
@@ -914,7 +1075,7 @@ export default function Home() {
         tags: clonedTags,
         visibility: "private",
         status: "draft",
-        voting_enabled: source.voting_enabled,
+        voting_enabled: false,
         cloned_from_id: source.id,
         cloned_from_name: source.name,
       })
@@ -971,15 +1132,14 @@ export default function Home() {
       return;
     }
     if (!window.confirm("Clear every selected winner and reset this bracket? Contestants and seeds will stay in place.")) return;
+    if (!tournamentId || !pickKey) return;
+    latestWinnersRef.current = {};
     setWinners({});
-    if (!tournamentId) {
-      setSaveState("idle");
-      return;
-    }
-    setSaveState("saving");
-    const { error } = await supabase.from("matches").delete().eq("tournament_id", tournamentId);
-    setSaveState(error ? "error" : "saved");
-    if (error) window.alert(`Could not clear bracket: ${error.message}`);
+    const id = tournamentId;
+    void pickQueue.enqueue(pickKey, async () => {
+      const { error } = await supabase.from("matches").delete().eq("tournament_id", id);
+      if (error) throw error;
+    });
   }
 
   function changeSize(nextSize: number) {
@@ -1186,7 +1346,7 @@ export default function Home() {
       }
       const { error } = await supabase
         .from("tournaments")
-        .update({ name: tournamentName.trim(), bracket_size: size, tags, visibility, status: visibility === "public" ? "published" : "draft", voting_enabled: playMode === "voting", theme_json: bracketTheme, updated_at: new Date().toISOString() })
+        .update({ name: tournamentName.trim(), bracket_size: size, tags, visibility, status: visibility === "public" ? "published" : "draft", theme_json: bracketTheme, updated_at: new Date().toISOString() })
         .eq("id", activeId)
         .eq("owner_id", session.user.id);
       if (error) return failSave();
@@ -1194,7 +1354,7 @@ export default function Home() {
       const slug = `${tournamentName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "tournament"}-${crypto.randomUUID().slice(0, 8)}`;
       const { data, error } = await supabase
         .from("tournaments")
-        .insert({ owner_id: session.user.id, name: tournamentName.trim(), slug, bracket_size: size, tags, visibility, status: visibility === "public" ? "published" : "draft", voting_enabled: playMode === "voting", theme_json: bracketTheme })
+        .insert({ owner_id: session.user.id, name: tournamentName.trim(), slug, bracket_size: size, tags, visibility, status: visibility === "public" ? "published" : "draft", voting_enabled: false, theme_json: bracketTheme })
         .select("id,owner_id,name,slug,bracket_size,status,visibility,tags,voting_enabled,updated_at,cloned_from_id,cloned_from_name,theme_json")
         .single();
       if (error || !data) return failSave();
@@ -1234,23 +1394,46 @@ export default function Home() {
       const temporaryError = temporaryResults.find((result) => result.error)?.error;
       if (temporaryError) return failSave(temporaryError.message);
 
-      const { data, error } = await supabase
-        .from("contestants")
-        .upsert(filled.map((item) => ({
-          ...(item.id ? { id: item.id } : {}),
-          tournament_id: activeId,
-          seed: item.seed,
-          name: item.name.trim(),
-          short_name: item.shortName.trim() || item.name.trim(),
-          details: item.details.trim(),
-          image_url: item.imageUrl.trim() || null,
-          image_asset_id: item.imageAssetId ?? null,
-          accent_color: item.accentColor,
-          updated_at: new Date().toISOString(),
-        })), { onConflict: "id" })
-        .select();
-      if (error) return failSave(error.message);
-      const bySeed = new Map((data ?? []).map((row) => [row.seed, row]));
+      const toPayload = (item: Contestant) => ({
+        tournament_id: activeId,
+        seed: item.seed,
+        name: item.name.trim(),
+        short_name: item.shortName.trim() || item.name.trim(),
+        details: item.details.trim(),
+        image_url: item.imageUrl.trim() || null,
+        image_asset_id: item.imageAssetId ?? null,
+        accent_color: item.accentColor,
+        updated_at: new Date().toISOString(),
+      });
+
+      const existingRows = filled.filter((item) => item.id);
+      const newRows = filled.filter((item) => !item.id);
+      const savedRows: Array<{ id: string; seed: number }> = [];
+
+      if (existingRows.length) {
+        const { data, error } = await supabase
+          .from("contestants")
+          .upsert(existingRows.map((item) => ({
+            id: item.id as string,
+            ...toPayload(item),
+          })), { onConflict: "id" })
+          .select("id,seed");
+        if (error) return failSave(error.message);
+        savedRows.push(...((data ?? []) as Array<{ id: string; seed: number }>));
+      }
+
+      if (newRows.length) {
+        // Do not send an id for brand-new contestants. PostgreSQL's
+        // gen_random_uuid() default should create it on insert.
+        const { data, error } = await supabase
+          .from("contestants")
+          .insert(newRows.map(toPayload))
+          .select("id,seed");
+        if (error) return failSave(error.message);
+        savedRows.push(...((data ?? []) as Array<{ id: string; seed: number }>));
+      }
+
+      const bySeed = new Map(savedRows.map((row) => [row.seed, row]));
       setContestants((current) => current.map((item) => {
         const row = bySeed.get(item.seed);
         return row ? { ...item, id: row.id } : { ...item, id: item.name.trim() ? item.id : undefined };
@@ -1356,37 +1539,41 @@ export default function Home() {
   }
 
   function selectWinner(round: number, match: number, contestant: Contestant) {
-    setWinners((current) => updateWinnerMap(current, round, match, contestant));
-    setSaveState("idle");
+    if (!pickKey || !tournamentId || !contestant.id) return;
+    const next = updateWinnerMap(latestWinnersRef.current, round, match, contestant);
+    latestWinnersRef.current = next;
+    setWinners(next);
+    queueBracketPicks(tournamentId, pickKey, next);
   }
 
-  async function saveBracket() {
-    if (!tournamentId) return;
-    if (!session || activeTournament?.owner_id !== session.user.id) {
-      window.alert("Only the bracket owner can save matchup changes.");
-      return;
-    }
-    if (size >= 32) window.localStorage.setItem(`fatbrackets:regions:${tournamentId}`, JSON.stringify(regionNames));
-    setSaveState("saving");
+  function queueBracketPicks(id: string, key: string, picks: WinnerMap) {
     const rounds = Math.log2(size);
-    const rows = [];
+    const order = firstRoundSlotOrder(size);
+    const updatedAt = new Date().toISOString();
+    const rows: Array<{ tournament_id: string; round_number: number; match_number: number; contestant_one_id: string | null; contestant_two_id: string | null; winner_id: string | null; updated_at: string }> = [];
+    // Build from the exact new pick snapshot, not the previous render.
+    // Include null winners for invalidated downstream matchups.
     for (let round = 1; round <= rounds; round++) {
       const matchCount = size / 2 ** round;
       for (let match = 0; match < matchCount; match++) {
-        const [one, two] = roundParticipants(round, match);
+        const [one, two] = round === 1
+          ? [contestants[order[match * 2] - 1]?.id, contestants[order[match * 2 + 1] - 1]?.id]
+          : [picks[matchKey(round - 1, match * 2)], picks[matchKey(round - 1, match * 2 + 1)]];
         rows.push({
-          tournament_id: tournamentId,
+          tournament_id: id,
           round_number: round,
           match_number: match + 1,
-          contestant_one_id: one?.id ?? null,
-          contestant_two_id: two?.id ?? null,
-          winner_id: winners[matchKey(round, match)] ?? null,
-          updated_at: new Date().toISOString(),
+          contestant_one_id: one ?? null,
+          contestant_two_id: two ?? null,
+          winner_id: picks[matchKey(round, match)] ?? null,
+          updated_at: updatedAt,
         });
       }
     }
-    const { error } = await supabase.from("matches").upsert(rows, { onConflict: "tournament_id,round_number,match_number" });
-    setSaveState(error ? "error" : "saved");
+    void pickQueue.enqueue(key, async () => {
+      const { error } = await supabase.from("matches").upsert(rows, { onConflict: "tournament_id,round_number,match_number" });
+      if (error) throw error;
+    });
   }
 
   function updateAppSettings(nextSettings: AppSettings) {
@@ -1407,16 +1594,21 @@ export default function Home() {
   }
 
   return (
-    <main>
+    <main className={view === "bracket" ? "liveBracketWorkspace" : undefined}>
       <AppHeader
         session={session}
         view={view}
         canGoBack={viewHistory.length > 0}
         onBack={goBack}
         onDashboard={() => { navigate("dashboard"); loadDashboard(); }}
-        onExplore={() => { navigate("explore"); loadExplore(); }}
+        onExplore={() => navigate("explore")}
+        onCompetitions={() => openCompetitions()}
         onAdmin={() => navigate("admin")}
-        onProfile={() => navigate("profile")}
+        onProfile={() => { setProfileTab("profile"); navigate("profile"); }}
+        onFavorites={() => { setProfileTab("favorites"); navigate("profile"); }}
+        onCreateBracket={() => session ? afterPickSaves(() => newTournament()) : setAuthOpen(true)}
+        onCreateCompetition={() => session ? openCompetitions(null,null,true) : setAuthOpen(true)}
+        onSignOut={() => afterPickSaves(() => { void supabase.auth.signOut().then(() => navigate("explore")); })}
         profileName={profile?.display_name || [profile?.first_name, profile?.last_name].filter(Boolean).join(" ")}
         onSignIn={() => setAuthOpen(true)}
       />
@@ -1426,18 +1618,22 @@ export default function Home() {
           loading={loading}
           session={session}
           tournaments={tournaments}
-          onNew={session ? newTournament : () => setAuthOpen(true)}
+          onNew={session ? () => newTournament() : () => setAuthOpen(true)}
+          onNewImage={session ? () => newTournament(true) : () => setAuthOpen(true)}
           onOpen={(item) => openTournament(item, "bracket")}
           onManage={(item) => openTournament(item, "manage")}
           onClone={cloneTournament}
           onOpenOriginal={openOriginalBracket}
+          onCompetition={(item) => openCompetitions(null,item.id)}
         />
       )}
 
       {view === "explore" && (
         <Explore
-          loading={loading}
+          loading={exploreLoading}
           brackets={publicBrackets}
+          onCompetitions={() => openCompetitions()}
+          onOpenCompetition={(id) => openCompetitions(id)}
           onOpen={(item) => openTournament(item, "bracket")}
           onCreate={session ? newTournament : () => setAuthOpen(true)}
           onClone={cloneTournament}
@@ -1449,9 +1645,32 @@ export default function Home() {
         />
       )}
 
+      {view === "competitions" && (
+        <CompetitionManager key={competitionVisit} userId={session?.user.id ?? null}
+          initialId={competitionId} initialSource={competitionSource} initialCreate={competitionCreate} onDetailChange={setCompetitionId}
+          renderCanvas={(props) => <CompetitionBracketCanvas {...props} settings={appSettings} />}
+          onSignIn={() => setAuthOpen(true)} onOpenSource={openOriginalBracket} />
+      )}
+
       {view === "builder" && (
         <Builder
           contestants={contestants}
+          initialEntryMethod={builderImageStart ? "image" : "manual"}
+          onImportImage={(names, nextSize, title) => {
+            const order = firstRoundSlotOrder(nextSize);
+            const slots = blankContestants(nextSize);
+            order.forEach((slot, index) => {
+              const name = names[index] ?? "";
+              slots[slot - 1] = { ...slots[slot - 1], name, shortName: name, overallSeed: overallSeedForSlot(slot, nextSize) };
+            });
+            setTournamentName(current => current.trim() ? current : title);
+            setSize(nextSize);
+            setContestants(slots);
+            setRegionNames(defaultRegionNames(nextSize));
+            setWinners({});
+            setSelectedSeed(null);
+            setSaveState("idle");
+          }}
           name={tournamentName}
           saveState={saveState}
           search={search}
@@ -1475,12 +1694,10 @@ export default function Home() {
             setSelectedSeed(null);
             setSaveState("idle");
           }}
-          playMode={playMode}
           tags={tags}
           visibility={visibility}
           regionNames={regionNames}
           onRegionNames={(names) => { setRegionNames(names); setSaveState("idle"); }}
-          onPlayMode={(mode) => { setPlayMode(mode); setSaveState("idle"); }}
           onTags={(nextTags) => { setTags(nextTags); setSaveState("idle"); }}
           onVisibility={(nextVisibility) => { setVisibility(nextVisibility); setSaveState("idle"); }}
           onSave={saveTournament}
@@ -1498,17 +1715,16 @@ export default function Home() {
           saveState={saveState}
           size={size}
           regionNames={regionNames}
-          playMode={playMode}
           tags={tags}
           visibility={visibility}
           seedingStyle={seedingStyle}
           selectedSeed={selectedSeed}
           onBack={goBack}
           onOpenBracket={openBracket}
+          onCompetition={() => tournamentId && openCompetitions(null, tournamentId)}
           onSave={saveTournament}
           onName={(value) => { setTournamentName(value); setSaveState("idle"); }}
           onRegionNames={(names) => { setRegionNames(names); setSaveState("idle"); }}
-          onPlayMode={(mode) => { setPlayMode(mode); setSaveState("idle"); }}
           onTags={(nextTags) => { setTags(nextTags); setSaveState("idle"); }}
           onVisibility={(nextVisibility) => { setVisibility(nextVisibility); setSaveState("idle"); }}
           onSeedingStyle={changeSeedingStyle}
@@ -1538,12 +1754,16 @@ export default function Home() {
       )}
 
 
-      {view === "profile" && session && profile && (
+      {view === "profile" && session && profile?.id === session.user.id && (
         <ProfilePage
+          key={profile.id}
           profile={profile}
+          loadError={profileLoadError}
+          onReload={loadProfile}
+          initialTab={profileTab}
           email={session.user.email || ""}
           createdBrackets={tournaments.slice(0, 6)}
-          favoriteBrackets={favoriteBrackets.slice(0, 6)}
+          favoriteBrackets={profileTab === "favorites" ? favoriteBrackets : favoriteBrackets.slice(0, 6)}
           recentSubmissions={recentSubmissions}
           onSave={saveProfile}
           onUploadAvatar={uploadProfileAvatar}
@@ -1553,7 +1773,7 @@ export default function Home() {
       )}
 
       {view === "public-profile" && publicProfile && (
-        <PublicProfilePage profile={publicProfile} brackets={publicProfileBrackets} onOpen={(item) => openTournament(item, "bracket")} onRemix={cloneTournament} />
+        <PublicProfilePage viewerId={session?.user.id ?? null} profile={publicProfile} brackets={publicProfileBrackets} onOpen={(item) => openTournament(item, "bracket")} onRemix={cloneTournament} />
       )}
 
       {view === "admin" && (
@@ -1561,16 +1781,30 @@ export default function Home() {
           settings={appSettings}
           onChange={updateAppSettings}
           onReset={() => updateAppSettings(defaultAppSettings)}
+          onImageLibrary={session && imageAdminId === session.user.id ? () => navigate("image-library") : undefined}
         />
       )}
 
+      {view === "image-library" && session && (
+        <AdminImageLibrary key={session.user.id} onBack={() => navigate("admin")} onOpenBracket={async (id) => {
+          const { data, error } = await supabase.from("tournaments")
+            .select("id,owner_id,name,slug,bracket_size,status,visibility,tags,voting_enabled,updated_at,cloned_from_id,cloned_from_name,theme_json")
+            .eq("id", id).single();
+          if (error || !data) throw error || new Error("Bracket is no longer available.");
+          await openTournament(data as Tournament, "bracket");
+        }} />
+      )}
+      {view === "image-library" && !session && <div className="workspace"><p>Sign in as an Image Library administrator.</p></div>}
+
       {view === "bracket" && (
         <Bracket
+          key={`${tournamentId}-${size}`}
           tournamentId={tournamentId}
           slug={activeTournament?.slug || ""}
           contestants={contestants}
           name={tournamentName}
-          saveState={saveState}
+          saveState={pickKey ? pickSaveStates[pickKey] ?? "saved" : "idle"}
+          onRetrySave={() => { if (pickKey) void pickQueue.retry(pickKey); }}
           size={size}
           winners={fillMode ? submissionWinners : winners}
           regionNames={regionNames}
@@ -1579,7 +1813,7 @@ export default function Home() {
           theme={bracketTheme}
           editable={activeIsOwner || fillMode}
           participants={fillMode ? submissionParticipants : roundParticipants}
-          onSave={fillMode ? submitFilledBracket : saveBracket}
+          onSave={submitFilledBracket}
           onClear={fillMode ? () => { setSubmissionWinners({}); setSubmissionState("idle"); } : clearBracket}
           onEdit={() => navigate("manage")}
           onWinner={fillMode ? selectSubmissionWinner : selectWinner}
@@ -1610,39 +1844,48 @@ export default function Home() {
   );
 }
 
-function AppHeader({ session, profileName, view, canGoBack, onBack, onDashboard, onExplore, onAdmin, onProfile, onSignIn }: { session: Session | null; profileName: string; view: View; canGoBack: boolean; onBack: () => void; onDashboard: () => void; onExplore: () => void; onAdmin: () => void; onProfile: () => void; onSignIn: () => void }) {
-  return <header className="appHeader">
+function AppHeader({ session, profileName, view, canGoBack, onBack, onDashboard, onExplore, onCompetitions, onAdmin, onProfile, onFavorites, onCreateBracket, onCreateCompetition, onSignIn, onSignOut }: { session: Session | null; profileName: string; view: View; canGoBack: boolean; onBack: () => void; onDashboard: () => void; onExplore: () => void; onCompetitions: () => void; onAdmin: () => void; onProfile: () => void; onFavorites: () => void; onCreateBracket: () => void; onCreateCompetition: () => void; onSignIn: () => void; onSignOut: () => void }) {
+  const [menu,setMenu] = useState<"create"|"account"|null>(null);
+  const menuRef=useRef<HTMLDivElement>(null);
+  useEffect(() => { setMenu(null); },[view,session?.user.id]);
+  useEffect(() => {
+    const close=(event:PointerEvent)=>{if(!menuRef.current?.contains(event.target as Node))setMenu(null);};
+    const escape=(event:KeyboardEvent)=>{if(event.key==="Escape")setMenu(null);};
+    document.addEventListener("pointerdown",close); document.addEventListener("keydown",escape);
+    return ()=>{document.removeEventListener("pointerdown",close); document.removeEventListener("keydown",escape);};
+  },[]);
+  const action=(fn:()=>void)=>{setMenu(null);fn();};
+  return <header className="appHeader streamlinedHeader">
     <button className="appBackButton" onClick={onBack} disabled={!canGoBack} aria-label="Go back">←</button>
-    <button className="brand brandButton" onClick={onDashboard}><i>///</i>Fat<span>Brackets</span></button>
-    <nav><button className={view === "dashboard" ? "active" : ""} onClick={onDashboard}>My Brackets</button><button className={view === "explore" ? "active" : ""} onClick={onExplore}>Explore</button>{session && <button className={view === "admin" ? "active" : ""} onClick={onAdmin}>Admin</button>}</nav>
-    <div className="headerAccount">{session ? <><button className={`profileNameButton ${view === "profile" ? "active" : ""}`} onClick={onProfile}>{profileName || "Profile"}</button><button className="signOutButton" onClick={() => supabase.auth.signOut()}>Sign out</button></> : <button className="profileNameButton" onClick={onSignIn}>Sign in</button>}</div>
+    <button className="brand brandButton" onClick={onExplore}><i>///</i>Fat<span>Brackets</span></button>
+    <nav aria-label="Main navigation"><button className={view === "explore" ? "active" : ""} onClick={onExplore}>Explore</button><button className={["dashboard","builder","manage"].includes(view) ? "active" : ""} onClick={onDashboard}>My Brackets</button><button className={view === "competitions" ? "active" : ""} onClick={onCompetitions}>Competitions</button></nav>
+    <div className="headerAccount streamlinedAccount" ref={menuRef}>
+      <div className="headerMenuAnchor"><button className="headerCreate" onClick={()=>setMenu(menu==="create"?null:"create")} aria-expanded={menu==="create"}>＋ Create</button>{menu==="create"&&<div className="headerDropdown"><button onClick={()=>action(onCreateBracket)}>Create bracket</button><button onClick={()=>action(onCreateCompetition)}>Launch competition</button></div>}</div>
+      {session?<div className="headerMenuAnchor"><button className="profileNameButton headerProfile" onClick={()=>setMenu(menu==="account"?null:"account")} aria-expanded={menu==="account"} aria-label="Account menu">{profileName||"Account"} <span>▾</span></button>{menu==="account"&&<div className="headerDropdown"><button onClick={()=>action(onProfile)}>Profile</button><button onClick={()=>action(onFavorites)}>Favorites</button><button onClick={()=>action(onAdmin)}>Admin settings</button><button onClick={()=>action(onSignOut)}>Sign out</button></div>}</div>:<button className="profileNameButton" onClick={onSignIn}>Sign in</button>}
+    </div>
   </header>;
 }
 
-function Dashboard({ loading, session, tournaments, onNew, onOpen, onManage, onClone, onOpenOriginal }: {
-  loading: boolean; session: Session | null; tournaments: Tournament[]; onNew: () => void; onOpen: (item: Tournament) => void; onManage: (item: Tournament) => void; onClone: (item: Tournament) => void; onOpenOriginal: (id: string) => void;
+function Dashboard({ loading, session, tournaments, onNew, onNewImage, onOpen, onManage, onClone, onOpenOriginal, onCompetition }: {
+  loading: boolean; session: Session | null; tournaments: Tournament[]; onNew: () => void; onNewImage: () => void; onOpen: (item: Tournament) => void; onManage: (item: Tournament) => void; onClone: (item: Tournament) => void; onOpenOriginal: (id: string) => void; onCompetition: (item: Tournament) => void;
 }) {
   return <div className="workspace dashboard">
-    <div className="dashboardHero">
-      <div><small>YOUR BRACKET HQ</small><h1>Make the matchup.<br /><span>Settle the debate.</span></h1><p>Create a bracket for sports, music, movies—or whatever your group argues about most.</p></div>
-      <button onClick={onNew}>＋ Create Bracket</button>
-    </div>
-    <div className="dashboardTop"><div><h2>My Brackets</h2><p>Pick up where you left off.</p></div><span>{tournaments.length} total</span></div>
+    <div className="dashboardCollectionHeader"><div><h1>My Brackets</h1><p>{session ? `${tournaments.length} saved bracket${tournaments.length===1?"":"s"}` : "Create, save and manage your brackets."}</p></div><div className="dashboardCollectionActions"><button className="compSecondary" onClick={onNewImage}>Import bracket image</button><button className="compPrimary" onClick={onNew}>＋ Create bracket</button></div></div>
     {!session ? <EmptyState title="Sign in to build your first bracket" text="Your brackets will stay synced across devices." button="Sign in" onClick={onNew} />
       : loading ? <div className="loadingState">Loading your brackets…</div>
       : tournaments.length === 0 ? <EmptyState title="No brackets yet" text="Create your first bracket and start seeding the field." button="Create Bracket" onClick={onNew} />
       : <div className="tournamentGrid">{tournaments.map((item) => <article className="tournamentCard" key={item.id}>
-          <div className="cardBracket"><span /><span /><span /><span /></div>
-          <div className="cardMeta"><span className={`statusPill ${item.status}`}>{item.status}</span><span>{item.bracket_size} contestants</span></div>
+          <BracketCardPreview id={item.id} size={item.bracket_size} order={firstRoundSlotOrder(item.bracket_size)} updatedAt={item.updated_at} viewerId={session?.user.id ?? null} onOpen={()=>onOpen(item)} />
+          <div className="cardMeta"><span className={`statusPill ${item.status}`}>{item.status}</span><span>{item.visibility === "public" ? "Public" : "Private"} · {item.bracket_size} entries</span></div>
           <h3>{item.name}</h3>
           {item.cloned_from_id && <button className="cloneLineage" onClick={() => onOpenOriginal(item.cloned_from_id as string)}>Remixed from {item.cloned_from_name || "original bracket"} ↗</button>}
           <p>Updated {new Date(item.updated_at).toLocaleDateString()}</p>
-          <button className="cloneTextButton" onClick={() => onClone(item)}>Remix bracket</button><div className="cardActions adminCardActions"><button className="manageButton" onClick={() => onManage(item)}>Manage</button><button onClick={() => onOpen(item)}>Open Bracket</button></div>
+          <div className="galleryCardLinks"><button className="cloneTextButton" onClick={() => onClone(item)}>Remix</button><button className="cloneTextButton" onClick={()=>onCompetition(item)}>Launch competition ↗</button></div><div className="cardActions adminCardActions"><button className="manageButton" onClick={() => onManage(item)}>Manage</button><button onClick={() => onOpen(item)}>Open Bracket</button></div>
         </article>)}</div>}
   </div>;
 }
 
-function Explore({ loading, brackets, onOpen, onCreate, onClone, onOpenOriginal, canClone, currentUserId, favoriteIds, onFavorite }: { loading: boolean; brackets: Tournament[]; onOpen: (item: Tournament) => void; onCreate: () => void; onClone: (item: Tournament) => void; onOpenOriginal: (id: string) => void; canClone: boolean; currentUserId: string | null; favoriteIds: string[]; onFavorite: (item: Tournament) => void }) {
+function Explore({ loading, brackets, onOpen, onCreate, onClone, onOpenOriginal, canClone, currentUserId, favoriteIds, onFavorite, onCompetitions, onOpenCompetition }: { loading: boolean; brackets: Tournament[]; onOpen: (item: Tournament) => void; onCreate: () => void; onClone: (item: Tournament) => void; onOpenOriginal: (id: string) => void; canClone: boolean; currentUserId: string | null; favoriteIds: string[]; onFavorite: (item: Tournament) => void; onCompetitions: () => void; onOpenCompetition: (id: string) => void }) {
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const categories = [
     { icon: "♫", title: "Music", text: "Songs, albums, artists and eras." },
@@ -1654,12 +1897,13 @@ function Explore({ loading, brackets, onOpen, onCreate, onClone, onOpenOriginal,
   ];
   const visible = activeTag ? brackets.filter((item) => item.tags?.includes(activeTag)) : brackets;
   return <div className="workspace explorePage">
-    <section className="exploreHero"><div><small>DISCOVER THE DEBATE</small><h1>Explore brackets made for everything.</h1><p>Find a matchup worth arguing about, follow its winner, or use it as inspiration for your own.</p></div><button onClick={onCreate}>＋ Create Bracket</button></section>
+    <section className="exploreHero"><div><small>DISCOVER THE DEBATE</small><h1>Pick a side. Settle the debate.</h1><p>Join a live competition or discover a bracket worth sharing.</p></div><button onClick={onCreate}>＋ Create Bracket</button></section>
+    <CompetitionDiscovery userId={currentUserId} onOpen={onOpenCompetition} onBrowse={onCompetitions} />
     <details className="exploreSection browseTagPanel"><summary><div><h2>Browse by tag</h2><p>Open tag filters to narrow the community gallery.</p></div><span>{activeTag || "All tags"}</span></summary><div className="browseTagBody">{activeTag && <button className="clearTagFilter" onClick={() => setActiveTag(null)}>Show all</button>}<div className="categoryGrid">{categories.map((category) => <button className={`categoryCard ${activeTag === category.title ? "active" : ""}`} key={category.title} onClick={() => setActiveTag(category.title)}><i>{category.icon}</i><div><h3>{category.title}</h3><p>{category.text}</p></div></button>)}</div></div></details>
-    <section className="exploreSection"><div className="dashboardTop"><div><h2>{activeTag ? `${activeTag} brackets` : "Public brackets"}</h2><p>Published brackets from the FatBrackets community.</p></div><span>{visible.length} available</span></div>
+    <section className="exploreSection"><div className="dashboardTop"><div><h2>{activeTag ? `${activeTag} brackets` : "Recently updated brackets"}</h2><p>Published brackets from the FatBrackets community.</p></div><span>{visible.length} available</span></div>
       {loading ? <div className="loadingState">Loading public brackets…</div>
         : visible.length === 0 ? <div className="exploreEmpty"><b>No brackets found here yet.</b><p>Create the first public bracket for this tag and claim the lane.</p><button onClick={onCreate}>Create the first contender</button></div>
-        : <div className="tournamentGrid exploreGrid">{visible.map((item) => <article className={`tournamentCard exploreTournamentCard ${currentUserId === item.owner_id ? "ownedByMe" : "communityOwned"}`} key={item.id}><div className="ownershipRibbon">{currentUserId === item.owner_id ? "Your bracket" : "Community bracket"}</div><div className="cardBracket"><span /><span /><span /><span /></div><div className="cardMeta"><span className={`statusPill ${item.status}`}>{item.status}</span><span>{item.bracket_size} contestants</span></div><h3>{item.name}</h3>{item.cloned_from_id && <button className="cloneLineage" onClick={() => onOpenOriginal(item.cloned_from_id as string)}>Remixed from {item.cloned_from_name || "original bracket"} ↗</button>}<div className="tagRow">{(item.tags ?? []).slice(0,4).map((tag) => <span key={tag}>{tag}</span>)}</div><p>Updated {new Date(item.updated_at).toLocaleDateString()}</p><div className="cardActions exploreActions"><button onClick={() => onOpen(item)}>View Bracket</button><button onClick={() => onClone(item)}>{canClone ? "Remix" : "Sign in to remix"}</button><button className={`favoriteButton ${favoriteIds.includes(item.id) ? "active" : ""}`} onClick={() => onFavorite(item)}>{favoriteIds.includes(item.id) ? "★ Favorited" : "☆ Favorite"}</button></div></article>)}</div>}
+        : <div className="tournamentGrid exploreGrid">{visible.map((item) => <article className={`tournamentCard exploreTournamentCard ${currentUserId === item.owner_id ? "ownedByMe" : "communityOwned"}`} key={item.id}><div className="ownershipRibbon">{currentUserId === item.owner_id ? "Your bracket" : "Community bracket"}</div><BracketCardPreview id={item.id} size={item.bracket_size} order={firstRoundSlotOrder(item.bracket_size)} updatedAt={item.updated_at} viewerId={currentUserId} onOpen={()=>onOpen(item)} /><div className="cardMeta"><span className={`statusPill ${item.status}`}>{item.status}</span><span>{item.bracket_size} entries</span></div><h3>{item.name}</h3>{item.cloned_from_id && <button className="cloneLineage" onClick={() => onOpenOriginal(item.cloned_from_id as string)}>Remixed from {item.cloned_from_name || "original bracket"} ↗</button>}<div className="tagRow">{(item.tags ?? []).slice(0,4).map((tag) => <span key={tag}>{tag}</span>)}</div><p>Updated {new Date(item.updated_at).toLocaleDateString()}</p><div className="cardActions exploreActions"><button onClick={() => onOpen(item)}>View Bracket</button><button onClick={() => onClone(item)}>{canClone ? "Remix" : "Sign in to remix"}</button><button className={`favoriteButton ${favoriteIds.includes(item.id) ? "active" : ""}`} onClick={() => onFavorite(item)}>{favoriteIds.includes(item.id) ? "★ Favorited" : "☆ Favorite"}</button></div></article>)}</div>}
     </section>
   </div>;
 }
@@ -1699,15 +1943,16 @@ function EmptyState({ title, text, button, onClick }: { title: string; text: str
 }
 
 function Builder(props: {
+  initialEntryMethod: EntryMethod; onImportImage: (names: string[], size: number, title: string) => void;
   contestants: Contestant[]; name: string; saveState: SaveState; search: string; selectedSeed: number | null; size: number;
   onBack: () => void; onBracket: () => void; onChangeName: (value: string) => void; onChangeSize: (value: number) => void;
-  onRandomize: () => void; onImport: (entries: ImportedEntry[]) => void; playMode: PlayMode; tags: string[]; visibility: "private" | "public"; regionNames: string[];
-  onRegionNames: (names: string[]) => void; onPlayMode: (mode: PlayMode) => void; onTags: (tags: string[]) => void; onVisibility: (visibility: "private" | "public") => void; onSave: () => void;
+  onRandomize: () => void; onImport: (entries: ImportedEntry[]) => void; tags: string[]; visibility: "private" | "public"; regionNames: string[];
+  onRegionNames: (names: string[]) => void; onTags: (tags: string[]) => void; onVisibility: (visibility: "private" | "public") => void; onSave: () => void;
   onSearch: (value: string) => void; onSelectSeed: (seed: number | null) => void;
   onUpdateContestant: (seed: number, patch: Partial<Contestant>) => void;
   onUploadImage: (seed: number, source: ImageUploadPayload) => void | Promise<void>;
 }) {
-  const [entryMethod, setEntryMethod] = useState<EntryMethod>("manual");
+  const [entryMethod, setEntryMethod] = useState<EntryMethod>(props.initialEntryMethod);
   const [pastedList, setPastedList] = useState("");
   const [importMessage, setImportMessage] = useState("");
   const selected = props.contestants.find((item) => item.seed === props.selectedSeed);
@@ -1852,7 +2097,7 @@ function Builder(props: {
   return <>
     <div className="workspace">
       <div className="heading">
-        <div><button className="back" onClick={props.onBack}>← My Brackets</button><small>● BRACKET BUILDER</small><h1>Build your bracket</h1><p>{complete} of {props.size} entries added.</p></div>
+        <div><small>● BRACKET BUILDER</small><h1>Build your bracket</h1><p>{complete} of {props.size} entries added.</p></div>
         <div className="actions"><SaveLabel state={props.saveState} /><button className="secondaryAction" onClick={props.onSave}>Save changes</button><button onClick={props.onBracket}>Open bracket →</button></div>
       </div>
       <div className="grid">
@@ -1867,21 +2112,17 @@ function Builder(props: {
             <div><b>Region names</b><small>Each region contains 16 contestants.</small></div>
             <div className="regionNameGrid">{props.regionNames.map((region, index) => <label key={index}>Region {index + 1}<input value={region} maxLength={24} onChange={(event) => props.onRegionNames(props.regionNames.map((name, nameIndex) => nameIndex === index ? event.target.value : name))} /></label>)}</div>
           </div>}
-          <label>How will winners be decided?</label>
-          <div className="playModes">
-            <PlayModeCard title="Manual" text="You choose every matchup winner." chosen={props.playMode === "manual"} onClick={() => props.onPlayMode("manual")} />
-            <PlayModeCard title="Voting" text="Prepare the bracket for audience voting." chosen={props.playMode === "voting"} onClick={() => props.onPlayMode("voting")} />
-            <PlayModeCard title="Random" text="Use the randomizer to settle each matchup." chosen={props.playMode === "random"} onClick={() => props.onPlayMode("random")} />
-          </div>
           <label>How do you want to add entries?</label>
-          <div className="methods">
+          <div className="methods imageImportMethods">
             <Method icon="✎" title="Enter manually" text="Build the field one seed at a time" active={entryMethod === "manual"} onClick={() => setEntryMethod("manual")} />
             <Method icon="≡" title="Paste a list" text="Paste names or smart comma-delimited rows" active={entryMethod === "paste"} onClick={() => setEntryMethod("paste")} />
             <Method icon="⇧" title="Upload a file" text="Import a TXT or CSV file" active={entryMethod === "upload"} onClick={() => setEntryMethod("upload")} />
+            <Method icon="▧" title="Import bracket image" text="Drop or paste a screenshot" active={entryMethod === "image"} onClick={() => setEntryMethod("image")} />
           </div>
           {entryMethod === "paste" && <div className="importBox"><textarea placeholder={'Jordan\nLeBron\nKobe\nMagic'} value={pastedList} onChange={(event) => setPastedList(event.target.value)} /><button onClick={() => importText(pastedList)}>Import list</button></div>}
           {entryMethod === "upload" && <div className="importBox uploadBox"><input type="file" accept=".txt,.csv,text/plain,text/csv" onChange={(event) => uploadFile(event.target.files?.[0])} /><small>Name is required. Seed, description, and image URL are optional. Headers may be missing, misspelled, or out of order.</small></div>}
-          {importMessage && <p className="importMessage">{importMessage}</p>}
+          {entryMethod === "image" && <BracketImageImporter onApply={props.onImportImage} hasEntries={complete > 0} />}
+          {importMessage && entryMethod !== "image" && <p className="importMessage">{importMessage}</p>}
         </section>
         <section className="panel seedPanel">
           <div className="panelHeader"><Title n="02" title="Seed your field" text="Click any seed to edit its entry." /><button onClick={props.onRandomize}>↝ Randomize seeds</button></div>
@@ -2036,17 +2277,19 @@ function ManageImportPanel({ size, onImport }: { size: number; onImport: (entrie
 }
 
 function ManageBracket(props: {
-  contestants: Contestant[]; name: string; saveState: SaveState; size: number; regionNames: string[]; playMode: PlayMode; tags: string[]; visibility: "private" | "public"; seedingStyle: SeedingStyle;
-  selectedSeed: number | null; onBack: () => void; onOpenBracket: () => void; onSave: () => void;
-  onName: (value: string) => void; onRegionNames: (names: string[]) => void; onPlayMode: (mode: PlayMode) => void; onTags: (tags: string[]) => void; onVisibility: (visibility: "private" | "public") => void; onSeedingStyle: (style: SeedingStyle) => void;
+  contestants: Contestant[]; name: string; saveState: SaveState; size: number; regionNames: string[]; tags: string[]; visibility: "private" | "public"; seedingStyle: SeedingStyle;
+  selectedSeed: number | null; onBack: () => void; onOpenBracket: () => void; onCompetition: () => void; onSave: () => void;
+  onName: (value: string) => void; onRegionNames: (names: string[]) => void; onTags: (tags: string[]) => void; onVisibility: (visibility: "private" | "public") => void; onSeedingStyle: (style: SeedingStyle) => void;
   onSelectSeed: (seed: number | null) => void; onUpdateContestant: (seed: number, patch: Partial<Contestant>) => void;
   onSwap: (fromSeed: number, toSeed: number) => void; onToggleLock: (seed: number) => void;
   onRandomizeAll: () => void; onRandomizeRegion: (index: number) => void; onUploadImage: (seed: number, source: ImageUploadPayload) => void | Promise<void>; onCacheLegacyImages: () => Promise<{ total: number; cached: number; failed: number }>; onMergeImport: (entries: ImportedEntry[]) => void; onDelete: () => void;
   clonedFromId: string | null; clonedFromName: string | null; onOpenOriginal: (id: string) => void;
   theme: BracketTheme; settings: AppSettings; currentUserId: string; onThemeChange: (theme: BracketTheme) => void;
 }) {
-  type ManageTab = "settings" | "entries" | "styler" | "importer";
+  type ManageTab = "settings" | "entries" | "styler";
   const [activeTab, setActiveTab] = useState<ManageTab>("settings");
+  const [importOpen,setImportOpen] = useState(false);
+  useEffect(()=>{if(!importOpen)return;const escape=(e:KeyboardEvent)=>{if(e.key==="Escape")setImportOpen(false);};window.addEventListener("keydown",escape);return()=>window.removeEventListener("keydown",escape);},[importOpen]);
   const [entrySearch, setEntrySearch] = useState("");
   const [legacyCacheState, setLegacyCacheState] = useState<"idle" | "working">("idle");
   const [legacyCacheMessage, setLegacyCacheMessage] = useState("");
@@ -2059,29 +2302,29 @@ function ManageBracket(props: {
   return <div className="managePage">
     <div className="manageTopbar">
       <div><small>MANAGE BRACKET</small><input className="manageName" value={props.name} onChange={(event) => props.onName(event.target.value)} /></div>
-      <div className="manageTopActions"><button className="secondaryAction" onClick={props.onSave}>Save changes</button><SaveLabel state={props.saveState} /><button onClick={props.onOpenBracket}>Open bracket →</button></div>
+      <div className="manageTopActions"><button className="secondaryAction" onClick={props.onSave}>Save changes</button><SaveLabel state={props.saveState} /><button className="secondaryAction" disabled={props.saveState !== "saved"} title={props.saveState !== "saved" ? "Save your changes first" : "Launch a competition from the saved field"} onClick={props.onCompetition}>Launch competition</button><button onClick={props.onOpenBracket}>Open bracket →</button></div>
     </div>
     {props.clonedFromId && <button className="manageCloneLineage" onClick={() => props.onOpenOriginal(props.clonedFromId as string)}>Remixed from {props.clonedFromName || "original bracket"} — view original ↗</button>}
 
     <nav className="manageTabs" aria-label="Manage bracket sections">
-      <button className={activeTab === "settings" ? "active" : ""} onClick={() => setActiveTab("settings")}><span>01</span><b>Settings</b><small>Visibility, tags, play and ranking</small></button>
+      <button className={activeTab === "settings" ? "active" : ""} onClick={() => setActiveTab("settings")}><span>01</span><b>Settings</b><small>Visibility, tags and ranking</small></button>
       <button className={activeTab === "entries" ? "active" : ""} onClick={() => setActiveTab("entries")}><span>02</span><b>Entries</b><small>Search, seed, edit and organize</small></button>
       <button className={activeTab === "styler" ? "active" : ""} onClick={() => setActiveTab("styler")}><span>03</span><b>Styler</b><small>Colors, cards, lines and shared styles</small></button>
-      <button className={activeTab === "importer" ? "active" : ""} onClick={() => setActiveTab("importer")}><span>04</span><b>Importer</b><small>Upload a file or paste a list</small></button>
     </nav>
 
     {activeTab === "settings" && <div className="manageTabPanel manageSettingsTab">
       <section className="manageSettingsCard manageIdentityCard">
-        <div className="manageSectionHeading"><span>01</span><div><b>Bracket settings</b><small>Control where this bracket appears and how it is played.</small></div></div>
+        <div className="manageSectionHeading"><span>01</span><div><b>Bracket settings</b><small>Control where this bracket appears and how rankings are displayed.</small></div></div>
         <div className="manageFieldGrid manageSettingsTwoColumn">
           <div className="manageTagsField"><TagSelector tags={props.tags} onChange={props.onTags} compact /></div>
           <div className="manageSettingsRight"><div className="visibilityChoice compact"><div><b>Visibility</b><small>Only public brackets appear in Explore.</small></div><div><button className={props.visibility === "private" ? "chosen" : ""} onClick={() => props.onVisibility("private")}>Private</button><button className={props.visibility === "public" ? "chosen" : ""} onClick={() => props.onVisibility("public")}>Public</button></div></div>
           <div className="manageSettingSelects">
-            <label className="managePlayMode"><span>Play mode</span><select value={props.playMode} onChange={(event) => props.onPlayMode(event.target.value as PlayMode)}><option value="manual">Manual</option><option value="voting">Voting</option><option value="random">Random</option></select></label>
+
             <label className="managePlayMode"><span>Ranking display</span><select value={props.seedingStyle} onChange={(event) => props.onSeedingStyle(event.target.value as SeedingStyle)}><option value="seedless">Seedless — no ranking</option><option value="overall">Overall ranking</option>{props.size >= 32 && <option value="regional">Regional ranking</option>}</select></label>
           </div></div>
         </div>
       </section>
+
       <section className="dangerZone"><div><b>Delete bracket</b><p>Permanently removes the bracket, entries, matchups and votes.</p></div><button onClick={props.onDelete}>Delete bracket</button></section>
     </div>}
 
@@ -2101,7 +2344,7 @@ function ManageBracket(props: {
       <div className="entrySearchBar"><span>⌕</span><input value={entrySearch} onChange={(event) => setEntrySearch(event.target.value)} placeholder="Search entries by name or details" /><small>{entrySearch ? `${props.contestants.filter((item) => `${item.name} ${item.details}`.toLowerCase().includes(entrySearch.toLowerCase())).length} matches` : `${props.contestants.filter((item) => item.name).length} filled entries`}</small>{entrySearch && <button onClick={() => setEntrySearch("")}>Clear</button>}</div>
       <div className="regionAdminToolbar">
         <div><small>ORGANIZE YOUR FIELD</small><b>{regionCount === 1 ? "Bracket Entries" : "Regions & Entries"}</b><p>Drag entries to reseed or move them. Lock favorites before randomizing.</p></div>
-        <div className="regionAdminTools">
+        <div className="regionAdminTools"><button className="secondaryAction" onClick={()=>setImportOpen(true)}>Import / merge entries</button>
           {legacyImageCount > 0 && <button className="secondaryAction cacheLegacyButton" disabled={legacyCacheState === "working"} onClick={async () => {
             setLegacyCacheState("working");
             setLegacyCacheMessage(`Caching ${legacyImageCount} legacy image${legacyImageCount === 1 ? "" : "s"}…`);
@@ -2149,7 +2392,7 @@ function ManageBracket(props: {
         })}
       </div>
     </div>}
-    {activeTab === "importer" && <div className="manageTabPanel manageImporterTab"><section className="manageImporterCard"><div className="manageSectionHeading"><span>04</span><div><b>Import or merge entries</b><small>Upload a CSV/TXT file or paste rows. Existing entries are updated by seed or matching name.</small></div></div><ManageImportPanel size={props.size} onImport={props.onMergeImport} /></section></div>}
+    {importOpen && <div className="entryImportOverlay" onClick={()=>setImportOpen(false)}><section role="dialog" aria-modal="true" aria-labelledby="entries-import-heading" className="entryImportDialog" onClick={e=>e.stopPropagation()}><div className="compSectionHeader"><div><h2 id="entries-import-heading">Import or merge entries</h2><p>Upload a CSV/TXT file or paste rows. Existing entries are updated by seed or matching name.</p></div><button className="compSecondary" onClick={()=>setImportOpen(false)}>Close</button></div><ManageImportPanel size={props.size} onImport={props.onMergeImport} /></section></div>}
     {selected && <ContestantDrawer contestant={selected} onClose={() => props.onSelectSeed(null)} onUpdate={props.onUpdateContestant} onUpload={props.onUploadImage} />}
   </div>;
 }
@@ -2167,25 +2410,37 @@ function ContestantDrawer({ contestant, onClose, onUpdate, onUpload }: {
   const [cropSource, setCropSource] = useState<CropSource | null>(null);
   const [imageTask, setImageTask] = useState<"" | "pasting" | "capturing" | "fetching">("");
 
-  const searchLibrary = useCallback(async (query: string) => {
-    const normalized = query.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    if (!normalized) { setLibraryImages([]); return; }
-    setLibraryLoading(true);
-    const terms = normalized.split(/\s+/).filter(Boolean);
-    const searchTerm = terms.join("%");
-    const { data } = await supabase.from("image_assets")
-      .select("id,label,public_url,usage_count")
-      .ilike("normalized_name", `%${searchTerm}%`)
-      .order("usage_count", { ascending: false })
-      .limit(8);
-    setLibraryImages((data ?? []) as Array<{ id: string; label: string; public_url: string; usage_count: number }>);
-    setLibraryLoading(false);
-  }, []);
-
   useEffect(() => {
-    const timer = window.setTimeout(() => searchLibrary(libraryQuery || contestant.name), 250);
-    return () => window.clearTimeout(timer);
-  }, [libraryQuery, contestant.name, searchLibrary]);
+    let cancelled = false;
+    const normalized = (libraryQuery || contestant.name).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    setLibraryImages([]);
+    if (!normalized) {
+      setLibraryLoading(false);
+      return;
+    }
+    setLibraryLoading(true);
+    const timer = window.setTimeout(async () => {
+      const searchTerm = normalized.split(/\s+/).filter(Boolean).join("%");
+      try {
+        const { data, error } = await supabase.from("image_assets")
+          .select("id,label,public_url,usage_count")
+          .eq("hide_from_previews", false)
+          .eq("deletion_pending", false)
+          .ilike("normalized_name", `%${searchTerm}%`)
+          .order("usage_count", { ascending: false })
+          .limit(8);
+        if (!cancelled) setLibraryImages(error ? [] : (data ?? []));
+      } catch {
+        if (!cancelled) setLibraryImages([]);
+      } finally {
+        if (!cancelled) setLibraryLoading(false);
+      }
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [libraryQuery, contestant.name]);
 
   useEffect(() => () => {
     if (cropSource) URL.revokeObjectURL(cropSource.url);
@@ -2353,6 +2608,7 @@ function ImageCropEditor({ source, onClose, onSave }: {
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragState, setDragState] = useState<{ pointerId: number; x: number; y: number; originX: number; originY: number } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [cropError, setCropError] = useState("");
   const [stageWidth, setStageWidth] = useState(420);
   const stageHeight = Math.round(stageWidth * 0.72);
 
@@ -2390,7 +2646,8 @@ function ImageCropEditor({ source, onClose, onSave }: {
   const previewRatio = previewSize / cropSize;
 
   async function saveCrop() {
-    if (!imageSize) return;
+    if (!imageSize || saving) return;
+    setCropError("");
     setSaving(true);
     try {
       const sourceX = Math.max(0, Math.min(imageSize.width, (cropLeft - imageLeft) / effectiveScale));
@@ -2398,13 +2655,15 @@ function ImageCropEditor({ source, onClose, onSave }: {
       const sourceSize = Math.max(1, Math.min(imageSize.width - sourceX, imageSize.height - sourceY, cropSize / effectiveScale));
       const processed = await processCroppedContestantImage(source.blob, { x: sourceX, y: sourceY, size: sourceSize });
       await onSave({ processed, label: source.label });
+    } catch (error) {
+      setCropError(messageFromError(error, "Could not save the cropped image."));
     } finally {
       setSaving(false);
     }
   }
 
-  return <><button className="scrim" aria-label="Close crop editor" onClick={onClose} /><aside className="contestantDrawer cropDrawer">
-    <div className="asideTitle"><div><small>IMAGE CROP</small><h2>Preview, adjust and save</h2></div><button onClick={onClose}>×</button></div>
+  return <><button className="scrim" aria-label="Close crop editor" disabled={saving} onClick={onClose} /><aside className="contestantDrawer cropDrawer">
+    <div className="asideTitle"><div><small>IMAGE CROP</small><h2>Preview, adjust and save</h2></div><button disabled={saving} onClick={onClose}>×</button></div>
     <div className="cropEditorLayout">
       <div className="cropStage" onPointerDown={(event) => { event.preventDefault(); setDragState({ pointerId: event.pointerId, x: event.clientX, y: event.clientY, originX: offset.x, originY: offset.y }); }} onPointerMove={(event) => { if (!dragState || dragState.pointerId !== event.pointerId) return; event.preventDefault(); setOffset(clampOffset({ x: dragState.originX + (event.clientX - dragState.x), y: dragState.originY + (event.clientY - dragState.y) })); }} onPointerUp={(event) => { if (dragState?.pointerId === event.pointerId) setDragState(null); }} onPointerCancel={() => setDragState(null)}>
         <img src={source.url} alt="Crop source" draggable={false} onLoad={(event) => { const target = event.currentTarget; setImageSize({ width: target.naturalWidth, height: target.naturalHeight }); setOffset({ x: 0, y: 0 }); }} style={{ left: imageLeft, top: imageTop, width: drawWidth, height: drawHeight }} />
@@ -2430,62 +2689,114 @@ function ImageCropEditor({ source, onClose, onSave }: {
         <p className="cropHint">Drag the image beneath the square frame. Uploads, pasted images, image URLs and screen captures all use this same crop flow.</p>
       </div>
     </div>
-    <div className="asideActions cropActions"><button onClick={onClose}>Cancel</button><button onClick={saveCrop} disabled={saving || !imageSize}>{saving ? "Saving…" : "Use cropped image"}</button></div>
+    {cropError && <p role="alert" className="cropSaveError">{cropError}</p>}
+    <div className="asideActions cropActions"><button disabled={saving} onClick={onClose}>Cancel</button><button onClick={saveCrop} disabled={saving || !imageSize}>{saving ? "Saving…" : "Use cropped image"}</button></div>
   </aside></>;
 }
 
-function ProfilePage({ profile, email, createdBrackets, favoriteBrackets, recentSubmissions, onSave, onUploadAvatar, onOpen, onRemix }: { profile: UserProfile; email: string; createdBrackets: Tournament[]; favoriteBrackets: Tournament[]; recentSubmissions: Array<BracketSubmission & { tournaments?: Tournament | Tournament[] | null }>; onSave: (profile: UserProfile) => Promise<void>; onUploadAvatar: (source: ImageUploadPayload) => Promise<string | undefined>; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
+function ProfilePage({ profile, loadError, onReload, initialTab, email, createdBrackets, favoriteBrackets, recentSubmissions, onSave, onUploadAvatar, onOpen, onRemix }: { profile: UserProfile; loadError: string; onReload: () => Promise<void>; initialTab: "profile" | "favorites"; email: string; createdBrackets: Tournament[]; favoriteBrackets: Tournament[]; recentSubmissions: Array<BracketSubmission & { tournaments?: Tournament | Tournament[] | null }>; onSave: (profile: UserProfile) => Promise<UserProfile>; onUploadAvatar: (source: ImageUploadPayload) => Promise<string>; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
   const [draft, setDraft] = useState(profile);
   const [saving, setSaving] = useState(false);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [message, setMessage] = useState("");
-  useEffect(() => setDraft(profile), [profile]);
-  function setField<K extends keyof UserProfile>(key: K, value: UserProfile[K]) { setDraft((current) => ({ ...current, [key]: value })); }
-  async function submit() { setSaving(true); setMessage(""); try { await onSave(draft); setMessage("Profile saved."); } catch (error) { setMessage(error instanceof Error ? error.message : "Could not save profile."); } finally { setSaving(false); } }
+  const [failed, setFailed] = useState(false);
+  const previousProfile = useRef(profile);
+  // Avatar persistence and session refreshes must not discard unsaved text edits.
+  useEffect(() => {
+    const previous = previousProfile.current;
+    previousProfile.current = profile;
+    setDraft(current => {
+      const next = { ...current };
+      (Object.keys(profile) as Array<keyof UserProfile>).forEach(key => {
+        if (current[key] === previous[key]) next[key] = profile[key];
+      });
+      return next;
+    });
+  }, [profile]);
+  const dirty = (Object.keys(profile) as Array<keyof UserProfile>).some(key => draft[key] !== profile[key]);
+  const disabled = saving || avatarBusy || Boolean(loadError);
+  function setField<K extends keyof UserProfile>(key: K, value: UserProfile[K]) {
+    setDraft(current => ({ ...current, [key]: value }));
+    setMessage(""); setFailed(false);
+  }
+  async function submit() {
+    if (disabled) return;
+    setSaving(true); setMessage(""); setFailed(false);
+    try { const saved = await onSave(draft); setDraft(saved); setMessage("Profile saved."); }
+    catch (error) { setFailed(true); setMessage(messageFromError(error, "Could not save profile.")); }
+    finally { setSaving(false); }
+  }
+  if (initialTab === "favorites") return <div className="workspace profilePage"><div className="dashboardTop"><div><h1>Favorites</h1><p>Brackets you have saved from the community.</p></div></div><ProfileBracketShelf viewerId={profile.id} title="Favorite brackets" empty="Favorite community brackets from Explore to save them here." brackets={favoriteBrackets} onOpen={onOpen} onRemix={onRemix} /></div>;
   return <div className="workspace profilePage">
-    <header className="profileHero"><ProfileAvatarEditor profile={draft} onUploaded={(url) => setField("avatar_url", url)} onUpload={onUploadAvatar} /><div><small>YOUR FATBRACKETS PROFILE</small><h1>{draft.display_name || `${draft.first_name} ${draft.last_name}`.trim() || "Build your profile"}</h1><p>{draft.bio || "Tell the community who you are and what kinds of brackets you love."}</p></div><button onClick={submit} disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></header>
-    {message && <p className="profileMessage">{message}</p>}
+    <header className="profileHero"><ProfileAvatarEditor profile={draft} disabled={saving || Boolean(loadError)} onBusy={setAvatarBusy} onUploaded={url => { setDraft(current => ({...current, avatar_url: url})); setFailed(false); setMessage("Profile photo saved."); }} onUpload={onUploadAvatar} /><div><small>YOUR FATBRACKETS PROFILE</small><h1>{draft.display_name || `${draft.first_name} ${draft.last_name}`.trim() || "Build your profile"}</h1><p>{draft.bio || "Tell the community who you are and what kinds of brackets you love."}</p></div></header>
+    {loadError && <div className="profileMessage profileError" role="alert">Could not load your profile: {loadError} <button type="button" disabled={reloading} onClick={async () => { setReloading(true); try { await onReload(); } finally { setReloading(false); } }}>{reloading ? "Retrying…" : "Retry"}</button></div>}
     <div className="profileLayout">
-      <section className="profileEditor"><div className="profileSectionHeading"><div><small>ABOUT YOU</small><h2>Profile details</h2></div><span>{email}</span></div>
-        <div className="profileFormGrid"><label>First name<input value={draft.first_name} onChange={(e) => setField("first_name", e.target.value)} /></label><label>Last name<input value={draft.last_name} onChange={(e) => setField("last_name", e.target.value)} /></label><label>Display name<input value={draft.display_name} onChange={(e) => setField("display_name", e.target.value)} placeholder="Shown around FatBrackets" /></label><label>Location<input value={draft.location} onChange={(e) => setField("location", e.target.value)} placeholder="City, state or country" /></label></div>
-        <label>Brief description<textarea rows={4} value={draft.bio} onChange={(e) => setField("bio", e.target.value)} placeholder="Favorite topics, rivalries, bracket philosophy…" /></label>
-      </section>
-      <aside className="profileStats"><article><b>{createdBrackets.length}</b><span>Recent creations</span></article><article><b>{favoriteBrackets.length}</b><span>Favorites</span></article><article><b>{recentSubmissions.length}</b><span>Submitted picks</span></article></aside>
+      <form className="profileEditor" onSubmit={event => { event.preventDefault(); void submit(); }}><div className="profileSectionHeading"><div><small>ABOUT YOU</small><h2>Profile details</h2></div><span>{email}</span></div>
+        <fieldset disabled={disabled} className="profileFields">
+          <div className="profileFormGrid"><label>First name<input value={draft.first_name} onChange={e => setField("first_name", e.target.value)} /></label><label>Last name<input value={draft.last_name} onChange={e => setField("last_name", e.target.value)} /></label><label>Display name<input value={draft.display_name} onChange={e => setField("display_name", e.target.value)} placeholder="Shown around FatBrackets" /></label><label>Location<input value={draft.location} onChange={e => setField("location", e.target.value)} placeholder="City, state or country" /></label></div>
+          <label>Brief description<textarea rows={4} value={draft.bio} onChange={e => setField("bio", e.target.value)} placeholder="Favorite topics, rivalries, bracket philosophy…" /></label>
+        </fieldset>
+        <div className="profileSaveBar"><div aria-live="polite" className={failed ? "profileSaveError" : "profileSaveStatus"}>{message && <span>{message}</span>}{dirty && <span className="profileUnsaved">Unsaved profile details</span>}{!message && !dirty && !loadError && <span>All changes saved</span>}</div><button type="submit" disabled={disabled}>{saving ? "Saving…" : "Save profile"}</button></div>
+      </form>
+      <section className="profileStats" aria-label="Profile activity"><article><b>{createdBrackets.length}</b><span>Recent creations</span></article><article><b>{favoriteBrackets.length}</b><span>Favorites</span></article><article><b>{recentSubmissions.length}</b><span>Submitted picks</span></article></section>
     </div>
-    <ProfileBracketShelf title="Recently created" empty="Create a bracket and it will appear here." brackets={createdBrackets} onOpen={onOpen} onRemix={onRemix} />
-    <ProfileBracketShelf title="Favorite brackets" empty="Favorite community brackets from Explore to save them here." brackets={favoriteBrackets} onOpen={onOpen} onRemix={onRemix} />
-    <SubmissionShelf submissions={recentSubmissions} onOpen={onOpen} />
+    <ProfileBracketShelf viewerId={profile.id} title="Recently created" empty="Create a bracket and it will appear here." brackets={createdBrackets} onOpen={onOpen} onRemix={onRemix} />
+    <ProfileBracketShelf viewerId={profile.id} title="Favorite brackets" empty="Favorite community brackets from Explore to save them here." brackets={favoriteBrackets} onOpen={onOpen} onRemix={onRemix} />
+    <SubmissionShelf viewerId={profile.id} submissions={recentSubmissions} onOpen={onOpen} />
   </div>;
 }
 
-function ProfileAvatarEditor({ profile, onUploaded, onUpload }: { profile: UserProfile; onUploaded: (url: string) => void; onUpload: (source: ImageUploadPayload) => Promise<string | undefined> }) {
+function ProfileAvatarEditor({ profile, disabled, onBusy, onUploaded, onUpload }: { profile: UserProfile; disabled: boolean; onBusy: (busy: boolean) => void; onUploaded: (url: string) => void; onUpload: (source: ImageUploadPayload) => Promise<string> }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [cropSource, setCropSource] = useState<CropSource | null>(null);
   const [busy, setBusy] = useState(false);
-  function open(blob: Blob, label: string) { if (!blob.type.startsWith("image/")) return; setCropSource((current) => { if (current) URL.revokeObjectURL(current.url); return { blob, label, url: URL.createObjectURL(blob) }; }); }
-  async function paste() { setBusy(true); try { const read = (navigator.clipboard as Clipboard & { read?: () => Promise<ClipboardItem[]> }).read; if (!read) throw new Error("Clipboard image paste is unavailable in this browser."); const items = await read.call(navigator.clipboard); for (const item of items) { const type = item.types.find((value) => value.startsWith("image/")); if (type) { open(await item.getType(type), "profile-paste.png"); return; } } throw new Error("No image was found in the clipboard."); } catch (error) { window.alert(error instanceof Error ? error.message : "Could not paste image."); } finally { setBusy(false); } }
-  async function fromUrl() { const url = window.prompt("Paste an image URL"); if (!url) return; setBusy(true); try { const response = await fetch(url); if (!response.ok) throw new Error("Could not fetch that image."); const blob = await response.blob(); if (!blob.type.startsWith("image/")) throw new Error("That URL did not return an image."); open(blob, "profile-url.png"); } catch (error) { window.alert(error instanceof Error ? error.message : "Could not load image."); } finally { setBusy(false); } }
-  async function capture() { if (!navigator.mediaDevices?.getDisplayMedia) return window.alert("Screen capture is unavailable in this browser."); setBusy(true); let stream: MediaStream | null = null; try { stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }); const video = document.createElement("video"); video.srcObject = stream; await new Promise<void>((resolve) => { video.onloadedmetadata = () => resolve(); }); await video.play(); const canvas = document.createElement("canvas"); canvas.width = video.videoWidth; canvas.height = video.videoHeight; canvas.getContext("2d")?.drawImage(video, 0, 0); const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("Capture failed.")), "image/png")); open(blob, "profile-capture.png"); } catch (error) { if ((error as DOMException)?.name !== "NotAllowedError") window.alert(error instanceof Error ? error.message : "Could not capture screen."); } finally { stream?.getTracks().forEach((track) => track.stop()); setBusy(false); } }
-  return <div className="profileAvatarEditor"><div className="profileHeroAvatar">{profile.avatar_url ? <img src={profile.avatar_url} alt="Profile" /> : initials(profile.display_name || `${profile.first_name} ${profile.last_name}`)}</div><div className="profileAvatarActions"><button onClick={() => inputRef.current?.click()}>Upload</button><button onClick={paste} disabled={busy}>Paste</button><button onClick={fromUrl} disabled={busy}>URL</button><button onClick={capture} disabled={busy}>Capture</button></div><input ref={inputRef} hidden type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) open(file, file.name); event.currentTarget.value = ""; }} />{cropSource && <ImageCropEditor source={cropSource} onClose={() => setCropSource(null)} onSave={async (payload) => { const url = await onUpload(payload); if (url) onUploaded(url); setCropSource(null); }} />}</div>;
+  useEffect(() => { onBusy(busy || Boolean(cropSource)); }, [busy, cropSource, onBusy]);
+  useEffect(() => () => { if (cropSource) URL.revokeObjectURL(cropSource.url); }, [cropSource]);
+  // Native Ctrl+V still works on local HTTP, where Clipboard.read is unavailable.
+  useEffect(() => {
+    function receivePaste(event: ClipboardEvent) {
+      if (disabled || busy || cropSource) return;
+      const image = Array.from(event.clipboardData?.files ?? []).find(file => file.type.startsWith("image/"));
+      if (!image) return;
+      event.preventDefault();
+      setCropSource({ blob: image, label: image.name || "profile-paste.png", url: URL.createObjectURL(image) });
+    }
+    window.addEventListener("paste", receivePaste);
+    return () => window.removeEventListener("paste", receivePaste);
+  }, [disabled, busy, cropSource]);
+  function open(blob: Blob, label: string) { if (!blob.type.startsWith("image/")) { window.alert("Please choose an image file."); return; } setCropSource({ blob, label, url: URL.createObjectURL(blob) }); }
+  async function paste() { setBusy(true); try { const read = navigator.clipboard?.read; if (!read) throw new Error("Direct clipboard access is unavailable here. Copy an image and press Ctrl+V on your profile, or use Upload."); const items = await read.call(navigator.clipboard); for (const item of items) { const type = item.types.find((value) => value.startsWith("image/")); if (type) { open(await item.getType(type), "profile-paste.png"); return; } } throw new Error("No image was found in the clipboard."); } catch (error) { window.alert(error instanceof Error ? error.message : "Could not paste image."); } finally { setBusy(false); } }
+  async function fromUrl() { const url = window.prompt("Paste an image URL"); if (!url) return; setBusy(true); try { const blob = await fetchImageBlobForImport(url.trim()); open(blob, "profile-url.png"); } catch (error) { window.alert(error instanceof Error ? error.message : "Could not load image."); } finally { setBusy(false); } }
+  async function capture() { if (!navigator.mediaDevices?.getDisplayMedia) return window.alert("Screen capture requires a supported browser on HTTPS or localhost. You can take a screenshot and paste or upload it instead."); setBusy(true); let stream: MediaStream | null = null; try { stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }); const video = document.createElement("video"); video.srcObject = stream; await new Promise<void>((resolve) => { video.onloadedmetadata = () => resolve(); }); await video.play(); const canvas = document.createElement("canvas"); canvas.width = video.videoWidth; canvas.height = video.videoHeight; canvas.getContext("2d")?.drawImage(video, 0, 0); const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("Capture failed.")), "image/png")); open(blob, "profile-capture.png"); } catch (error) { if ((error as DOMException)?.name !== "NotAllowedError") window.alert(error instanceof Error ? error.message : "Could not capture screen."); } finally { stream?.getTracks().forEach((track) => track.stop()); setBusy(false); } }
+  return <div className="profileAvatarEditor"><div className="profileHeroAvatar">{profile.avatar_url ? <img src={profile.avatar_url} alt="Profile" /> : initials(profile.display_name || `${profile.first_name} ${profile.last_name}`)}</div><div className="profileAvatarActions"><button disabled={disabled || busy || Boolean(cropSource)} onClick={() => inputRef.current?.click()}>Upload</button><button onClick={paste} disabled={disabled || busy || Boolean(cropSource)}>Paste</button><button onClick={fromUrl} disabled={disabled || busy || Boolean(cropSource)}>URL</button><button onClick={capture} disabled={disabled || busy || Boolean(cropSource)}>Capture</button></div><input ref={inputRef} disabled={disabled || busy || Boolean(cropSource)} hidden type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) open(file, file.name); event.currentTarget.value = ""; }} />{cropSource && <ImageCropEditor source={cropSource} onClose={() => setCropSource(null)} onSave={async (payload) => { const url = await onUpload(payload); onUploaded(url); setCropSource(null); }} />}</div>;
 }
 
-function SubmissionShelf({ submissions, onOpen }: { submissions: Array<BracketSubmission & { tournaments?: Tournament | Tournament[] | null }>; onOpen: (item: Tournament) => void }) {
-  const rows = submissions.map((item) => ({ item, bracket: Array.isArray(item.tournaments) ? item.tournaments[0] : item.tournaments })).filter((row) => row.bracket) as Array<{ item: BracketSubmission; bracket: Tournament }>;
-  return <section className="profileShelf"><div className="profileSectionHeading"><div><small>ACTIVITY</small><h2>Recently filled out</h2></div></div>{rows.length ? <div className="profileBracketGrid">{rows.map(({ item, bracket }) => <article key={item.id || bracket.id}><div className="profileMiniBracket"><span/><span/><span/></div><div><small>Submitted {new Date(item.submitted_at).toLocaleDateString()}</small><h3>{bracket.name}</h3><p>Champion selected</p></div><div className="profileBracketActions"><button onClick={() => onOpen(bracket)}>Open</button></div></article>)}</div> : <p className="profileEmpty">Fill out a community bracket and it will appear here.</p>}</section>;
+function ProfileActivityCard({ bracket, viewerId, onOpen, onRemix, submittedAt }: { bracket: Tournament; viewerId: string | null; onOpen: (item: Tournament) => void; onRemix?: (item: Tournament) => void; submittedAt?: string }) {
+  return <article className="tournamentCard">
+    <BracketCardPreview id={bracket.id} size={bracket.bracket_size} order={firstRoundSlotOrder(bracket.bracket_size)} updatedAt={bracket.updated_at} viewerId={viewerId} onOpen={() => onOpen(bracket)} />
+    <div className="cardMeta"><span>{bracket.bracket_size} entries</span>{submittedAt && <span>Submitted {new Date(submittedAt).toLocaleDateString()}</span>}</div>
+    <h3>{bracket.name}</h3><div className="tagRow">{(bracket.tags ?? []).slice(0,4).map(tag => <span key={tag}>{tag}</span>)}</div>
+    <div className="cardActions profileBracketActions"><button onClick={() => onOpen(bracket)}>Open Bracket</button>{onRemix && <button onClick={() => onRemix(bracket)}>Remix</button>}</div>
+  </article>;
 }
-
-function PublicProfilePage({ profile, brackets, onOpen, onRemix }: { profile: UserProfile; brackets: Tournament[]; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
+function SubmissionShelf({ submissions, viewerId, onOpen }: { submissions: Array<BracketSubmission & { tournaments?: Tournament | Tournament[] | null }>; viewerId: string | null; onOpen: (item: Tournament) => void }) {
+  const rows = submissions.map(item => ({ item, bracket: Array.isArray(item.tournaments) ? item.tournaments[0] : item.tournaments })).filter(row => row.bracket) as Array<{ item: BracketSubmission; bracket: Tournament }>;
+  return <section className="profileShelf"><div className="profileSectionHeading"><div><small>ACTIVITY</small><h2>Recently filled out</h2></div></div>{rows.length ? <div className="profileBracketGrid">{rows.map(({ item, bracket }) => <ProfileActivityCard key={item.id || bracket.id} bracket={bracket} viewerId={viewerId} onOpen={onOpen} submittedAt={item.submitted_at} />)}</div> : <p className="profileEmpty">Fill out a community bracket and it will appear here.</p>}</section>;
+}
+function PublicProfilePage({ profile, viewerId, brackets, onOpen, onRemix }: { profile: UserProfile; viewerId: string | null; brackets: Tournament[]; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
   const name = profile.display_name || [profile.first_name, profile.last_name].filter(Boolean).join(" ") || "FatBrackets user";
-  return <div className="workspace profilePage publicProfilePage"><header className="profileHero"><div className="profileHeroAvatar">{profile.avatar_url ? <img src={profile.avatar_url} alt={name} /> : initials(name)}</div><div><small>FATBRACKETS CREATOR</small><h1>{name}</h1><p>{profile.bio || "This creator has not added a description yet."}</p>{profile.location && <span className="profileLocation">⌖ {profile.location}</span>}</div></header><ProfileBracketShelf title="Public brackets" empty="This creator has no public brackets yet." brackets={brackets} onOpen={onOpen} onRemix={onRemix} /></div>;
+  return <div className="workspace profilePage publicProfilePage"><header className="profileHero"><div className="profileHeroAvatar">{profile.avatar_url ? <img src={profile.avatar_url} alt={name} /> : initials(name)}</div><div><small>FATBRACKETS CREATOR</small><h1>{name}</h1><p>{profile.bio || "This creator has not added a description yet."}</p>{profile.location && <span className="profileLocation">⌖ {profile.location}</span>}</div></header><ProfileBracketShelf viewerId={viewerId} title="Public brackets" empty="This creator has no public brackets yet." brackets={brackets} onOpen={onOpen} onRemix={onRemix} /></div>;
+}
+function ProfileBracketShelf({ title, empty, brackets, viewerId, onOpen, onRemix }: { title: string; empty: string; brackets: Tournament[]; viewerId: string | null; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
+  return <section className="profileShelf"><div className="profileSectionHeading"><div><small>ACTIVITY</small><h2>{title}</h2></div></div>{brackets.length ? <div className="profileBracketGrid">{brackets.map(item => <ProfileActivityCard key={item.id} bracket={item} viewerId={viewerId} onOpen={onOpen} onRemix={onRemix} />)}</div> : <p className="profileEmpty">{empty}</p>}</section>;
 }
 
-function ProfileBracketShelf({ title, empty, brackets, onOpen, onRemix }: { title: string; empty: string; brackets: Tournament[]; onOpen: (item: Tournament) => void; onRemix: (item: Tournament) => void }) {
-  return <section className="profileShelf"><div className="profileSectionHeading"><div><small>ACTIVITY</small><h2>{title}</h2></div></div>{brackets.length ? <div className="profileBracketGrid">{brackets.map((item) => <article key={item.id}><div className="profileMiniBracket"><span/><span/><span/></div><div><small>{item.bracket_size} entries</small><h3>{item.name}</h3><p>{(item.tags || []).slice(0,3).join(" · ")}</p></div><div className="profileBracketActions"><button onClick={() => onOpen(item)}>Open</button><button onClick={() => onRemix(item)}>Remix</button></div></article>)}</div> : <p className="profileEmpty">{empty}</p>}</section>;
-}
-
-function AdminSettings({ settings, onChange, onReset }: {
+function AdminSettings({ settings, onChange, onReset, onImageLibrary }: {
   settings: AppSettings;
   onChange: (settings: AppSettings) => void;
   onReset: () => void;
+  onImageLibrary?: () => void;
 }) {
   function set<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
     onChange({ ...settings, [key]: value });
@@ -2493,7 +2804,7 @@ function AdminSettings({ settings, onChange, onReset }: {
   return <div className="workspace bracketStudioPage behaviorOnlyPage">
     <header className="studioHero">
       <div><small>FATBRACKETS APP CONTROL</small><h1>Admin Settings</h1><p>Adjust canvas movement, zoom and interaction defaults for this browser.</p></div>
-      <button className="secondaryStudioButton" onClick={onReset}>Reset behavior</button>
+      <div className="imageLibraryAdminActions">{onImageLibrary && <button className="studioSaveButton" onClick={onImageLibrary}>Image Library</button>}<button className="secondaryStudioButton" onClick={onReset}>Reset behavior</button></div>
     </header>
     <div className="studioLayout behaviorOnlyLayout">
       <main className="studioControls">
@@ -2662,11 +2973,52 @@ function SettingSlider({ label, help, value, min, max, step, display, onChange }
   return <label className="settingRow"><div><b>{label}</b><small>{help}</small></div><input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))} /><output>{display}</output></label>;
 }
 
-function Bracket({ tournamentId, slug, contestants, name, saveState, size, winners, regionNames, seedingStyle, settings, theme, editable, participants, onSave, onClear, onEdit, onWinner, isOwner, fillMode, submissionState, onBeginFill, onExitFill, ownerProfile, onOpenOwnerProfile }: {
+function CompetitionBracketCanvas({id,name,size,entries,order,winners,highlights,canSelect,onSelect,settings}: CompetitionCanvasProps & {settings:AppSettings}) {
+  const contestants=useMemo(()=>entries.map(e=>({id:String(e.seed),seed:e.seed,name:e.name,shortName:e.name,details:e.details??"",imageUrl:e.image_url??"",accentColor:colors[(e.seed-1)%colors.length],overallSeed:overallSeedForSlot(e.seed,size)})),[entries,size]);
+  const bySeed=useMemo(()=>new Map(contestants.map(e=>[e.seed,e])),[contestants]);
+  const toWinnerMap=(map:Record<string,number>)=>Object.fromEntries(Object.entries(map).map(([k,v])=>[k,String(v)]));
+  function participants(r:number,m:number) {
+    const pair=r===1?[order[2*m],order[2*m+1]]:[winners[matchKey(r-1,m*2)],winners[matchKey(r-1,m*2+1)]];
+    return pair.map(seed=>bySeed.get(seed)??null);
+  }
+  return <Bracket key={id} tournamentId={null} slug="" name={name} contestants={contestants} size={size} winners={toWinnerMap(winners)} highlightWinners={highlights?toWinnerMap(highlights):undefined}
+    regionNames={defaultRegionNames(size)} seedingStyle="seedless" settings={settings} theme={defaultBracketTheme}
+    editable={Boolean(canSelect)} participants={participants} canSelectMatch={canSelect} embedded
+    onWinner={(r,m,e)=>onSelect?.(r,m,e.seed)} saveState="idle" submissionState="idle" onSave={()=>{}} onClear={()=>{}} onEdit={()=>{}} isOwner={false} fillMode={false} onBeginFill={()=>{}} onExitFill={()=>{}} ownerProfile={null} onOpenOwnerProfile={()=>{}} />;
+}
+
+function readableInk(hex: string, tint = 0) {
+  const value = /^#[0-9a-f]{6}$/i.test(hex) ? hex.slice(1) : "14223b";
+  const blend = Math.max(0, Math.min(1, tint / 100));
+  const rgb = [0, 2, 4].map(i => {
+    const v = (parseInt(value.slice(i, i + 2), 16) * (1 - blend) + 255 * blend) / 255;
+    return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+  });
+  return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2] > .179 ? "#101827" : "#ffffff";
+}
+
+function Bracket({ tournamentId, slug, contestants, name, saveState, size, winners, regionNames, seedingStyle, settings, theme, editable, participants, onSave, onClear, onEdit, onWinner, isOwner, fillMode, submissionState, onBeginFill, onExitFill, ownerProfile, onOpenOwnerProfile, embedded = false, canSelectMatch, highlightWinners, onRetrySave }: {
   tournamentId: string | null; slug: string; contestants: Contestant[]; name: string; saveState: SaveState; size: number; winners: WinnerMap; regionNames: string[]; seedingStyle: SeedingStyle; settings: AppSettings; theme: BracketTheme; editable: boolean;
-  participants: (round: number, match: number) => Array<Contestant | null>; onSave: () => void; onClear: () => void; onEdit: () => void;
-  onWinner: (round: number, match: number, contestant: Contestant) => void; isOwner: boolean; fillMode: boolean; submissionState: SaveState; onBeginFill: () => void; onExitFill: () => void; ownerProfile: UserProfile | null; onOpenOwnerProfile: () => void;
+  participants: (round: number, match: number) => Array<Contestant | null>; onSave: () => void; onClear: () => void; onEdit: () => void; onRetrySave?: () => void;
+  onWinner: (round: number, match: number, contestant: Contestant) => void; isOwner: boolean; fillMode: boolean; submissionState: SaveState; onBeginFill: () => void; onExitFill: () => void; ownerProfile: UserProfile | null; onOpenOwnerProfile: () => void; embedded?: boolean; canSelectMatch?: (round:number,match:number)=>boolean; highlightWinners?: WinnerMap;
 }) {
+  const [layout, setLayout] = useState<"canvas" | "matchup" | "regional">(() => {
+    try {
+      const saved = localStorage.getItem("fatbrackets:bracket-view");
+      return !embedded && (saved === "matchup" || saved === "regional") ? saved : "canvas";
+    } catch { return "canvas"; }
+  });
+  const matchupLayout = !embedded && layout === "matchup";
+  const regionalLayout = !embedded && layout === "regional";
+  const fixedLayout = matchupLayout || regionalLayout;
+  // Keep focus outside the individual views, which mount/unmount on switching.
+  const matchupFocusRef = useRef<MatchFocus | undefined>(undefined);
+  const regionalStageRef = useRef(0);
+  const regionalEntryRef = useRef<MatchFocus | undefined>(undefined);
+  const canvasLastPickRef = useRef<MatchFocus | undefined>(undefined);
+  const canvasHandoffRef = useRef<{type: "match"; focus: MatchFocus} | {type: "stage"; stage: number} | null>(null);
+  const rememberMatchup = useCallback((focus: MatchFocus) => { matchupFocusRef.current = focus; }, []);
+  const rememberRegion = useCallback((stage: number) => { regionalStageRef.current = stage; }, []);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef({
     active: false,
@@ -2700,11 +3052,11 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
   const [shareOpen, setShareOpen] = useState(false);
   const [nextMatchupMode, setNextMatchupMode] = useState(() => {
     if (typeof window === "undefined") return false;
-    return window.localStorage.getItem(nextMatchupModeKey) === "true";
+    return !embedded && window.localStorage.getItem(nextMatchupModeKey) === "true";
   });
   useEffect(() => {
-    setNextMatchupMode(window.localStorage.getItem(nextMatchupModeKey) === "true");
-  }, [tournamentId]);
+    setNextMatchupMode(!embedded && window.localStorage.getItem(nextMatchupModeKey) === "true");
+  }, [tournamentId,embedded]);
   const rounds = Math.log2(size);
   const sideRounds = rounds - 1;
   const firstRoundMatchesPerSide = size / 4;
@@ -2870,8 +3222,8 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
 
   const setNextMode = useCallback((enabled: boolean) => {
     setNextMatchupMode(enabled);
-    window.localStorage.setItem(nextMatchupModeKey, String(enabled));
-  }, []);
+    if (!embedded) window.localStorage.setItem(nextMatchupModeKey, String(enabled));
+  }, [embedded]);
 
   const leaveNextMatchupMode = useCallback(() => {
     if (nextMatchupMode) setNextMode(false);
@@ -2886,14 +3238,22 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
   }, [fitBounds, getRegionBounds, leaveNextMatchupMode]);
 
   const finalStageLabel = size === 128 ? "Final Eight" : size === 64 ? "Final Four" : "Championship";
-  const finalStageOuterRounds = Math.max(0, sideRounds - regionRound);
-  const finalStageHalfWidth = Math.max(roundGap + cardWidth, finalStageOuterRounds * roundGap + cardWidth);
-  const finalStageBounds = useMemo(() => ({
-    minX: centerX - finalStageHalfWidth,
-    minY: centerY - 430,
-    maxX: centerX + finalStageHalfWidth,
-    maxY: centerY + 430,
-  }), [centerX, centerY, finalStageHalfWidth]);
+  const finalStageBounds = useMemo(() => {
+    const points = [{x: centerX, y: centerY - 215}, {x: centerX, y: centerY + 215}];
+    for (let round = regionRound + 1; regionCount && round < rounds; round++) {
+      const count = size / 2 ** round;
+      for (let match = 0; match < count; match++) {
+        const point = matchCenters.get(`${match < count / 2 ? "left" : "right"}-${round}-${match}`);
+        if (point) points.push({x: point.x, y: point.y - matchupHeight / 2}, {x: point.x, y: point.y + matchupHeight / 2});
+      }
+    }
+    return {
+      minX: Math.min(...points.map(p => p.x)) - Math.max(cardWidth / 2, 170) - 26,
+      maxX: Math.max(...points.map(p => p.x)) + Math.max(cardWidth / 2, 170) + 26,
+      minY: Math.min(...points.map(p => p.y)) - 38,
+      maxY: Math.max(...points.map(p => p.y)) + 38,
+    };
+  }, [centerX, centerY, cardWidth, matchCenters, matchupHeight, regionCount, regionRound, rounds, size]);
 
   const fitFinalStage = useCallback((preserveNextMode = false) => {
     if (!preserveNextMode) leaveNextMatchupMode();
@@ -2982,27 +3342,143 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
     fitBounds({ minX, minY, maxX, maxY });
   }, [cardWidth, centerX, centerY, fitBounds, fitFinalStage, getNextMatchupCenter, matchCenters, matchupHeight, nextMatchup, rounds, rowGap, sideRounds, size]);
 
+  const centerForMatch = useCallback((focus: MatchFocus) => {
+    if (focus.round === rounds) return {x: centerX, y: centerY};
+    const count = size / 2 ** focus.round;
+    return matchCenters.get(`${focus.match < count / 2 ? "left" : "right"}-${focus.round}-${focus.match}`);
+  }, [centerX, centerY, matchCenters, rounds, size]);
+
+  const focusCanvasMatch = useCallback((focus: MatchFocus) => {
+    const viewport = viewportRef.current;
+    const center = centerForMatch(focus);
+    if (!viewport || !center) return;
+    // Keep both cards visible on a narrow screen, and honor the admin zoom limit.
+    const final = focus.round === rounds;
+    const nextScale = Math.max(settings.minimumZoom, Math.min(
+      1.75, settings.maximumZoom,
+      (viewport.clientWidth - 36) / (final ? Math.max(340, cardWidth) : cardWidth),
+      (viewport.clientHeight - 36) / (final ? 428 : matchupHeight),
+    ));
+    stopMomentum();
+    updateScale(nextScale);
+    updatePan({x: viewport.clientWidth / 2 - center.x * nextScale, y: viewport.clientHeight / 2 - center.y * nextScale}, nextScale);
+    setSelectedRegion(regionCount ? focus.round > 4 ? "final-stage" : String(stageForMatch(size, focus)) : "full");
+  }, [cardWidth, centerForMatch, matchupHeight, regionCount, rounds, settings.maximumZoom, settings.minimumZoom, size, stopMomentum, updatePan, updateScale]);
+
+  const focusCanvasStage = useCallback((stage: number) => {
+    if (!regionCount) { setSelectedRegion("full"); fitCanvas(); }
+    else if (stage === regionCount) { setSelectedRegion("final-stage"); fitBounds(finalStageBounds); }
+    else {
+      const bounds = getRegionBounds(stage);
+      if (bounds) { setSelectedRegion(String(stage)); fitBounds(bounds); }
+    }
+  }, [finalStageBounds, fitBounds, fitCanvas, getRegionBounds, regionCount]);
+
+  function matchFromCanvas(): MatchFocus {
+    const viewport = viewportRef.current;
+    if (!viewport) return canvasLastPickRef.current ?? {round: 1, match: 0};
+    const {x, y} = panRef.current;
+    const zoom = scaleRef.current;
+    const recent = canvasLastPickRef.current;
+    if (recent) {
+      const center = centerForMatch(recent);
+      if (center && center.x * zoom + x >= 0 && center.x * zoom + x <= viewport.clientWidth &&
+          center.y * zoom + y >= 0 && center.y * zoom + y <= viewport.clientHeight) return recent;
+    }
+    if (nextMatchupMode && nextMatchup) return {round: nextMatchup.round, match: nextMatchup.match};
+    // When zoomed out to the entire bracket, there is no specific local focus.
+    if (x >= -1 && y >= -1 && x + canvasWidth * zoom <= viewport.clientWidth + 1 &&
+        y + canvasHeight * zoom <= viewport.clientHeight + 1 && nextMatchup) {
+      return {round: nextMatchup.round, match: nextMatchup.match};
+    }
+    const worldX = (viewport.clientWidth / 2 - x) / zoom;
+    const worldY = (viewport.clientHeight / 2 - y) / zoom;
+    let best: MatchFocus = {round: 1, match: 0};
+    let distance = Infinity;
+    for (let round = 1; round <= rounds; round++) {
+      for (let match = 0; match < size / 2 ** round; match++) {
+        const center = centerForMatch({round,match});
+        if (!center) continue;
+        const d = Math.hypot(center.x - worldX, center.y - worldY);
+        if (d < distance) { best = {round,match}; distance = d; }
+      }
+    }
+    return best;
+  }
+
+  function changeLayout(next: "canvas" | "matchup" | "regional") {
+    if (next === layout) return;
+    stopMomentum();
+    if (layout === "canvas") {
+      const focus = matchFromCanvas();
+      if (next === "matchup") matchupFocusRef.current = focus;
+      else {
+        regionalStageRef.current = stageForMatch(size, focus);
+        regionalEntryRef.current = focus;
+      }
+    } else if (layout === "matchup") {
+      const focus = matchupFocusRef.current ?? {round: 1, match: 0};
+      if (next === "regional") {
+        regionalStageRef.current = stageForMatch(size, focus);
+        regionalEntryRef.current = focus;
+      } else {
+        canvasLastPickRef.current = undefined;
+        canvasHandoffRef.current = {type: "match", focus};
+      }
+    } else {
+      const stage = regionalStageRef.current;
+      if (next === "matchup") {
+        matchupFocusRef.current = firstStageMatch(size, stage, ({round,match}) =>
+          participants(round,match).some(entry => entry?.id && entry.id === winners[matchKey(round,match)]));
+      } else {
+        canvasLastPickRef.current = undefined;
+        canvasHandoffRef.current = {type: "stage", stage};
+      }
+    }
+    // A deliberate view handoff wins over automatic Next Matchup following.
+    if (next === "canvas") setNextMode(false);
+    setLayout(next);
+    try { localStorage.setItem("fatbrackets:bracket-view", next); } catch { /* private storage may be unavailable */ }
+  }
+
   const regionSeparatorYs = useMemo(() => {
     if (regionCount <= 2) return [];
     const bounds = Array.from({ length: regionsPerSide }, (_, index) => getRegionBounds(index)).filter((value): value is NonNullable<ReturnType<typeof getRegionBounds>> => Boolean(value)).sort((a, b) => a.minY - b.minY);
     return bounds.slice(0, -1).map((boundsItem, index) => (boundsItem.maxY + bounds[index + 1].minY) / 2);
   }, [getRegionBounds, regionCount, regionsPerSide]);
 
-  useEffect(() => {
-    fitCanvas();
+  useLayoutEffect(() => {
+    if (fixedLayout) { stopMomentum(); return; }
     const viewport = viewportRef.current;
     if (!viewport) return;
-    const observer = new ResizeObserver(fitCanvas);
+    const handoff = canvasHandoffRef.current;
+    canvasHandoffRef.current = null;
+    if (handoff?.type === "match") focusCanvasMatch(handoff.focus);
+    else if (handoff?.type === "stage") focusCanvasStage(handoff.stage);
+    else fitCanvas();
+    let width = viewport.clientWidth;
+    let height = viewport.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextWidth = viewport.clientWidth;
+      const nextHeight = viewport.clientHeight;
+      if (width === nextWidth && height === nextHeight) return;
+      if (handoff) {
+        // Preserve the world point under the viewport center on resize.
+        updatePan({x: panRef.current.x + (nextWidth - width) / 2, y: panRef.current.y + (nextHeight - height) / 2});
+      } else fitCanvas();
+      width = nextWidth;
+      height = nextHeight;
+    });
     observer.observe(viewport);
     return () => observer.disconnect();
-  }, [fitCanvas]);
+  }, [fitCanvas, fixedLayout, focusCanvasMatch, focusCanvasStage, stopMomentum, updatePan]);
 
   const winnersSignature = JSON.stringify(winners);
   useEffect(() => {
-    if (!nextMatchupMode) return;
+    if (!nextMatchupMode || fixedLayout) return;
     const timer = window.setTimeout(() => focusNextMatchup(), 80);
     return () => window.clearTimeout(timer);
-  }, [focusNextMatchup, nextMatchupMode, winnersSignature]);
+  }, [focusNextMatchup, nextMatchupMode, winnersSignature, fixedLayout]);
 
   useEffect(() => () => stopMomentum(), [stopMomentum]);
   useEffect(() => { scaleRef.current = scale; }, [scale]);
@@ -3015,8 +3491,10 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
   }
 
   function selectMatchupWinner(round: number, match: number, contestant: Contestant) {
+    if (canSelectMatch && !canSelectMatch(round,match)) return;
     const isCurrentNextMatchup = nextMatchup?.round === round && nextMatchup?.match === match;
     if (nextMatchupMode && !isCurrentNextMatchup) setNextMode(false);
+    canvasLastPickRef.current = {round, match};
     onWinner(round, match, contestant);
   }
 
@@ -3219,22 +3697,51 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
   const roundLabel = (round: number) => round === sideRounds ? "Semifinal" : round === 1 ? `Round of ${size}` : `Round of ${size / 2 ** (round - 1)}`;
   const finalistY = [centerY - 160, centerY + 160];
 
-  return <div className={`bracketPage canvasPage theme-${theme.preset} image-${theme.imageShape}`} style={{ "--matchup-hover-scale": settings.matchupHoverScale, "--theme-gradient": theme.canvasGradientEnd, "--connector-color": theme.connectorColor, "--connector-width": `${theme.connectorWidth}px`, "--connector-dash": theme.connectorStyle === "dashed" ? "12 9" : theme.connectorStyle === "dotted" ? "2 8" : "none", "--card-bg": theme.cardBackground, "--advanced-card-bg": theme.advancedRoundCardBackground, "--card-hover-bg": theme.cardHoverBackground, "--winner-mark-color": theme.winnerMarkColor, "--card-border": theme.cardBorderColor, "--card-border-width": `${theme.cardBorderWidth}px`, "--card-radius": `${theme.cardRadius}px`, "--card-shadow-alpha": theme.cardShadow / 100, "--image-fit": theme.imageFit } as CSSProperties}>
-    <div className="bracketHeading canvasHeading">
+  return <div className={`bracketPage canvasPage ${fixedLayout ? "fixedMatchupPage" : ""} ${embedded?"embeddedCompetitionCanvas":""} theme-${theme.preset} image-${theme.imageShape}`} style={{ "--matchup-hover-scale": settings.matchupHoverScale, "--theme-gradient": theme.canvasGradientEnd, "--connector-color": theme.connectorColor, "--connector-width": `${theme.connectorWidth}px`, "--connector-dash": theme.connectorStyle === "dashed" ? "12 9" : theme.connectorStyle === "dotted" ? "2 8" : "none", "--card-bg": theme.cardBackground, "--advanced-card-bg": theme.advancedRoundCardBackground, "--card-hover-bg": theme.cardHoverBackground, "--winner-mark-color": theme.winnerMarkColor, "--card-border": theme.cardBorderColor, "--card-border-width": `${theme.cardBorderWidth}px`, "--card-radius": `${theme.cardRadius}px`, "--card-shadow-alpha": theme.cardShadow / 100, "--image-fit": theme.imageFit } as CSSProperties}>
+    {!embedded && <div className="bracketHeading canvasHeading bracketWorkspaceHeading">
       <div className="canvasTitle">
-        <h1>{name}</h1>
-        <div className="bracketByline"><p>Drag to move. Scroll or pinch to zoom. Double-click or double-tap to zoom toward that point.</p>{ownerProfile && <button className="ownerProfileLink" onClick={onOpenOwnerProfile}>by {ownerProfile.display_name || [ownerProfile.first_name, ownerProfile.last_name].filter(Boolean).join(" ") || "creator"}</button>}</div>
+        <h1 title={name}>{name}</h1>
+        <div className="bracketByline"><p>{matchupLayout ? "Choose a winner or navigate between matchups." : regionalLayout ? "Navigate regions and choose winners in the fixed bracket." : "Drag to move. Scroll or pinch to zoom. Double-click or double-tap to zoom toward that point."}</p>{ownerProfile && <button className="ownerProfileLink" onClick={onOpenOwnerProfile}>by {ownerProfile.display_name || [ownerProfile.first_name, ownerProfile.last_name].filter(Boolean).join(" ") || "creator"}</button>}</div>
       </div>
-      <div className="canvasActions">
-        {!isOwner && !fillMode && <><span className="readOnlyBadge">View only</span><button className="compactAction primaryAction" onClick={onBeginFill}>Fill out bracket</button></>}
-        {fillMode && <><button className="compactAction clearBracketAction" onClick={onClear}>Clear picks</button><button className="compactAction darkSecondary" onClick={onExitFill}>Exit picks</button><div className="saveActionGroup"><button className="compactAction primaryAction" onClick={onSave}>Submit picks</button><SaveLabel state={submissionState} /></div></>}
-        <button className="compactAction shareBracketAction" onClick={() => setShareOpen(true)}>{fillMode ? "Share picks" : "Share"}</button>
-        {isOwner && <button className="compactAction clearBracketAction" onClick={onClear}>Clear</button>}
-        {isOwner && <button className="compactAction darkSecondary" onClick={onEdit}>Edit bracket</button>}
-        {isOwner && <div className="saveActionGroup"><button className="compactAction primaryAction" onClick={onSave}>Save bracket</button><SaveLabel state={saveState} /></div>}
+      <div className={`bracketToolRail${isOwner && !fillMode ? " ownerAutoSave" : ""}`} aria-label="Bracket controls">
+        <div className="bracketModeGroup" role="group" aria-label="Bracket view">
+          <button type="button" aria-pressed={!fixedLayout} onClick={() => changeLayout("canvas")}>Canvas</button>
+          <button type="button" aria-pressed={regionalLayout} onClick={() => changeLayout("regional")}>Regional</button>
+          <button type="button" aria-pressed={matchupLayout} onClick={() => changeLayout("matchup")}>Matchup</button>
+        </div>
+        {isOwner && !fillMode && <div className="bracketAutoStatus"><span className="bracketToolStatus" role="status"><SaveLabel state={saveState}/></span>{saveState === "error" && <button type="button" className="bracketRetryButton" onClick={onRetrySave}>Retry</button>}</div>}
+        <div className="bracketToolGroup" role="group" aria-label="Bracket actions">
+          <button type="button" className="bracketToolButton" onClick={() => setShareOpen(true)}>{fillMode ? "Share picks" : "Share"}</button>
+          {isOwner && <button type="button" className="bracketToolButton" onClick={onEdit}>Edit bracket</button>}
+          {isOwner && <button type="button" className="bracketToolButton bracketToolDanger" onClick={onClear}>Clear</button>}
+          {fillMode && <><button type="button" className="bracketToolButton" onClick={onExitFill}>Exit picks</button><button type="button" className="bracketToolButton bracketToolDanger" onClick={onClear}>Clear picks</button></>}
+        </div>
+        {fillMode ? <div className="bracketToolSave">
+          <button type="button" className="bracketToolButton bracketToolPrimary" onClick={onSave}>Submit picks</button>
+          <span className="bracketToolStatus" role="status"><SaveLabel state={submissionState}/></span>
+        </div> : !isOwner && <div className="bracketToolSave">
+          <button type="button" className="bracketToolButton bracketToolPrimary" onClick={onBeginFill}>Fill out bracket</button>
+          <span className="bracketToolStatus">View only</span>
+        </div>}
       </div>
-    </div>
-    <div
+    </div>}
+    {matchupLayout ? <MatchupView key={`${tournamentId}-${fillMode ? "fill" : "bracket"}-${editable}`}
+      size={size} winners={winners} participants={participants} editable={editable} regions={effectiveRegionNames}
+      initialFocus={matchupFocusRef.current} onFocusChange={rememberMatchup}
+      seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)}
+      onWinner={onWinner} pattern={theme.canvasPattern} canvas={theme.canvasBackgroundColor} gradient={theme.canvasGradientEnd} tint={theme.canvasTint}
+      selectedColor={theme.selectedCardBackground} selectedText={readableInk(theme.selectedCardBackground)} cardText={readableInk(theme.cardBackground)}
+      emptyText={readableInk(theme.advancedRoundCardBackground)} surfaceText={readableInk(theme.canvasBackgroundColor, theme.canvasTint)} hoverText={readableInk(theme.cardHoverBackground)}
+      winnerMark={{ star: "★", crown: "♛", trophy: "🏆", bolt: "⚡", none: "" }[theme.winnerMark]}
+    /> : regionalLayout ? <RegionalView key={`${tournamentId}-${fillMode ? "fill" : "bracket"}-${editable}`}
+      size={size} names={effectiveRegionNames} winners={winners} participants={participants} editable={editable}
+      initialStage={regionalStageRef.current} initialFocus={regionalEntryRef.current} onStageChange={rememberRegion}
+      seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)}
+      onWinner={onWinner} pattern={theme.canvasPattern} canvas={theme.canvasBackgroundColor} gradient={theme.canvasGradientEnd} tint={theme.canvasTint}
+      selectedColor={theme.selectedCardBackground} selectedText={readableInk(theme.selectedCardBackground)} cardText={readableInk(theme.cardBackground)}
+      emptyText={readableInk(theme.advancedRoundCardBackground)} surfaceText={readableInk(theme.canvasBackgroundColor, theme.canvasTint)} hoverText={readableInk(theme.cardHoverBackground)}
+      winnerMark={{ star: "★", crown: "♛", trophy: "🏆", bolt: "⚡", none: "" }[theme.winnerMark]}
+    /> : <div
       className={`bracketViewport pattern-${theme.canvasPattern}`}
       style={{ "--canvas-bg": theme.canvasBackgroundColor, "--canvas-tint": theme.canvasTint / 100 } as CSSProperties}
       ref={viewportRef}
@@ -3249,8 +3756,8 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
       }}
       onWheel={(event) => { event.preventDefault(); zoomBy(event.deltaY > 0 ? -0.07 : 0.07, event.clientX, event.clientY); }}
     >
-      <div className="canvasOverlayNav">
-        {regionCount > 0 && <select className="regionSelect" aria-label="Choose region" value={selectedRegion === "next" ? "next" : selectedRegion} onChange={(event) => {
+      {(embedded ? regionCount > 0 : true) && <div className={`canvasOverlayNav${!embedded ? " canvasNextOnly" : ""}`}>
+        {embedded && regionCount > 0 && <select className="regionSelect" aria-label="Choose region" value={selectedRegion === "next" ? "next" : selectedRegion} onChange={(event) => {
           const value = event.target.value;
           if (value === "full") { leaveNextMatchupMode(); setSelectedRegion(value); fitCanvas(); }
           else if (value === "next") { setNextMode(true); focusNextMatchup(); }
@@ -3258,19 +3765,19 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
           else fitRegion(Number(value));
         }}>
           <option value="full">All</option>
-          <option value="next">Next matchup</option>
+          {!embedded&&<option value="next">Next matchup</option>}
           {effectiveRegionNames.map((region, index) => <option value={index} key={index}>{region}</option>)}
           <option value="final-stage">{finalStageLabel}</option>
         </select>}
-        <button
+        {!embedded&&<button
           className={`nextMatchupButton ${nextMatchupMode ? "active" : ""}`}
           onClick={toggleNextMatchupMode}
           aria-pressed={nextMatchupMode}
           title={nextMatchupMode ? "Turn off automatic next-matchup focus" : "Turn on automatic next-matchup focus"}
         >
           {nextMatchup ? `${nextMatchupMode ? "Following" : "Next"}: Round ${nextMatchup.round}, Seed ${nextMatchup.seed}` : nextMatchupMode ? "Following: Complete" : "Bracket complete"}
-        </button>
-      </div>
+        </button>}
+      </div>}
       <div className="viewportControls" aria-label="Bracket canvas controls">
         <button onClick={() => zoomBy(-0.1)} aria-label="Zoom out">−</button>
         <span>{Math.round(scale * 100)}%</span>
@@ -3334,9 +3841,9 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
                 top={center.y - matchupHeight / 2}
                 width={cardWidth}
                 options={participants(round, match)}
-                winnerId={winners[matchKey(round, match)]}
+                winnerId={(highlightWinners??winners)[matchKey(round, match)]}
                 seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)}
-                editable={editable}
+                editable={editable && (!canSelectMatch || canSelectMatch(round,match))}
                 onWinner={(item) => selectMatchupWinner(round, match, item)}
               />;
             })}
@@ -3345,16 +3852,16 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
 
         <div className="finalStage" style={{ left: centerX - cardWidth / 2, top: finalistY[0] - 54 }}>
           <h2>Finalist</h2>
-          <FinalistCard editable={editable} seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)} contestant={finalists[0]} selected={championId === finalists[0]?.id} onClick={() => finalists[0] && selectMatchupWinner(rounds, 0, finalists[0])} />
+          <FinalistCard editable={editable && (!canSelectMatch || canSelectMatch(rounds,0))} seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)} contestant={finalists[0]} selected={(highlightWinners??winners)[matchKey(rounds,0)] === finalists[0]?.id} onClick={() => finalists[0] && selectMatchupWinner(rounds, 0, finalists[0])} />
         </div>
         <div className="finalStage bottom" style={{ left: centerX - cardWidth / 2, top: finalistY[1] - 54 }}>
-          <FinalistCard editable={editable} seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)} contestant={finalists[1]} selected={championId === finalists[1]?.id} onClick={() => finalists[1] && selectMatchupWinner(rounds, 0, finalists[1])} />
+          <FinalistCard editable={editable && (!canSelectMatch || canSelectMatch(rounds,0))} seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)} contestant={finalists[1]} selected={(highlightWinners??winners)[matchKey(rounds,0)] === finalists[1]?.id} onClick={() => finalists[1] && selectMatchupWinner(rounds, 0, finalists[1])} />
           <h2>Finalist</h2>
         </div>
         <ChampionCard seedLabel={(item) => seedingStyle === "seedless" ? null : displayedSeed(item, size, seedingStyle)} contestant={champion} left={centerX - 170} top={centerY - 82} winnerMark={theme.winnerMark} />
       </div>
-    </div>
-    {shareOpen && <BracketShareModal
+    </div>}
+    {!embedded && shareOpen && <BracketShareModal
       name={name}
       creator={ownerProfile?.display_name || [ownerProfile?.first_name, ownerProfile?.last_name].filter(Boolean).join(" ") || "FatBrackets user"}
       slug={slug}
@@ -3363,36 +3870,49 @@ function Bracket({ tournamentId, slug, contestants, name, saveState, size, winne
       winners={winners}
       size={size}
       theme={theme}
+      seedingStyle={seedingStyle}
       initialLayout={size > 32 ? "spotlight" : "bracket"}
       onClose={() => setShareOpen(false)}
     />}
   </div>;
 }
 
-function BracketShareModal({ name, creator, slug, tournamentId, contestants, winners, size, theme, initialLayout, onClose }: {
-  name: string; creator: string; slug: string; tournamentId: string | null; contestants: Contestant[]; winners: WinnerMap; size: number; theme: BracketTheme; initialLayout: ShareLayout; onClose: () => void;
+function BracketShareModal({ name, creator, slug, tournamentId, contestants, winners, size, theme, seedingStyle, initialLayout, onClose }: {
+  name: string; creator: string; slug: string; tournamentId: string | null; contestants: Contestant[]; winners: WinnerMap; size: number; theme: BracketTheme; seedingStyle: SeedingStyle; initialLayout: ShareLayout; onClose: () => void;
 }) {
-  const [layout, setLayout] = useState<ShareLayout>(initialLayout);
-  const [format, setFormat] = useState<ShareFormat>("social");
-  const [showImages, setShowImages] = useState(true);
+  const savedPrefs = (() => { try { return JSON.parse(window.localStorage.getItem("fatbrackets:share-preferences") || "{}"); } catch { return {}; } })() as Partial<{ layout: ShareLayout; format: ShareFormat; showImages: boolean; showSeeds: boolean; showCreator: boolean }>;
+  const [layout, setLayout] = useState<ShareLayout>(savedPrefs.layout || initialLayout);
+  const [format, setFormat] = useState<ShareFormat>(savedPrefs.format || "social");
+  const [showImages, setShowImages] = useState(savedPrefs.showImages ?? true);
+  const [showSeeds, setShowSeeds] = useState(savedPrefs.showSeeds ?? (seedingStyle !== "seedless"));
+  const [showCreator, setShowCreator] = useState(savedPrefs.showCreator ?? true);
   const [previewUrl, setPreviewUrl] = useState("");
   const [blob, setBlob] = useState<Blob | null>(null);
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
   const link = shareUrl(slug, tournamentId);
 
+  const generation = useRef(0);
   const regenerate = useCallback(async () => {
-    setWorking(true); setMessage("");
+    const currentGeneration = ++generation.current;
+    setWorking(true); setMessage(""); setBlob(null); setPreviewUrl("");
     try {
-      const next = await createBracketShareImage({ name, creator, contestants, winners, size, theme, layout, format, showImages });
+      const filtered = showImages ? await filterSocialPreviewImages(contestants) : { entries: contestants, unavailable: false };
+      const next = await createBracketShareImage({ name, creator, contestants: filtered.entries, winners, size, theme, layout, format, showImages, showSeeds, showCreator, seedingStyle });
+      if (generation.current !== currentGeneration) return;
       setBlob(next);
-      setPreviewUrl((current) => { if (current) URL.revokeObjectURL(current); return URL.createObjectURL(next); });
+      setPreviewUrl(URL.createObjectURL(next));
+      if (filtered.unavailable) setMessage("Image visibility could not be verified. This preview contains no entry photos.");
     } catch (error) {
+      if (generation.current !== currentGeneration) return;
       console.error(error); setMessage(error instanceof Error ? error.message : "Could not create share image.");
-    } finally { setWorking(false); }
-  }, [name, creator, contestants, winners, size, theme, layout, format, showImages]);
+    } finally { if (generation.current === currentGeneration) setWorking(false); }
+  }, [name, creator, contestants, winners, size, theme, layout, format, showImages, showSeeds, showCreator, seedingStyle]);
 
-  useEffect(() => { regenerate(); }, [regenerate]);
+  useEffect(() => { void regenerate(); return () => { generation.current++; }; }, [regenerate]);
+  useEffect(() => {
+    window.localStorage.setItem("fatbrackets:share-preferences", JSON.stringify({ layout, format, showImages, showSeeds, showCreator }));
+  }, [layout, format, showImages, showSeeds, showCreator]);
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
 
   async function nativeShare() {
@@ -3424,8 +3944,13 @@ function BracketShareModal({ name, creator, slug, tournamentId, contestants, win
       <div className="shareControls">
         <div><small>LAYOUT</small><div className="shareSegment"><button className={layout === "bracket" ? "active" : ""} onClick={() => setLayout("bracket")}>Bracket</button><button className={layout === "spotlight" ? "active" : ""} onClick={() => setLayout("spotlight")}>Spotlight</button></div></div>
         <div><small>FORMAT</small><div className="shareSegment"><button className={format === "social" ? "active" : ""} onClick={() => setFormat("social")}>Social 1200×630</button><button className={format === "square" ? "active" : ""} onClick={() => setFormat("square")}>Square 1080</button></div></div>
-        <label className="shareCheck"><input type="checkbox" checked={showImages} onChange={(event) => setShowImages(event.target.checked)} /> Show entry images</label>
-        <div className="shareActionStack"><button className="sharePrimary" onClick={nativeShare} disabled={working}>Share…</button><button onClick={copyLink}>Copy Link</button><button onClick={copyImage} disabled={!blob}>Copy Image</button><button onClick={downloadImage} disabled={!blob}>Download Image</button></div>
+        <div className="shareToggleGrid">
+          <label className="shareCheck"><input type="checkbox" checked={showImages} onChange={(event) => setShowImages(event.target.checked)} /> Show entry images</label>
+          {seedingStyle !== "seedless" && <label className="shareCheck"><input type="checkbox" checked={showSeeds} onChange={(event) => setShowSeeds(event.target.checked)} /> Show seeds</label>}
+          <label className="shareCheck"><input type="checkbox" checked={showCreator} onChange={(event) => setShowCreator(event.target.checked)} /> Show creator</label>
+        </div>
+        <button className="shareFullSize" onClick={() => { if (previewUrl) window.open(previewUrl, "_blank", "noopener,noreferrer"); }} disabled={working || !previewUrl}>Open full-size preview</button>
+        <div className="shareActionStack"><button className="sharePrimary" onClick={nativeShare} disabled={working}>Share…</button><button onClick={copyLink}>Copy Link</button><button onClick={copyImage} disabled={working || !blob}>Copy Image</button><button onClick={downloadImage} disabled={working || !blob}>Download Image</button></div>
         <div className="shareLinkPreview"><small>PUBLIC LINK</small><code>{link}</code></div>
         {message && <p className="shareMessage">{message}</p>}
       </div>
@@ -3494,9 +4019,6 @@ function Title({ n, title, text }: { n: string; title: string; text: string }) {
 }
 function Method({ icon, title, text, active = false, onClick }: { icon: string; title: string; text: string; active?: boolean; onClick: () => void }) {
   return <button type="button" className={active ? "chosen" : ""} onClick={onClick}><i>{icon}</i><b>{title}</b><small>{text}</small></button>;
-}
-function PlayModeCard({ title, text, chosen, onClick }: { title: string; text: string; chosen: boolean; onClick: () => void }) {
-  return <button type="button" className={chosen ? "chosen" : ""} onClick={onClick}><b>{title}</b><small>{text}</small></button>;
 }
 function Player({ contestant, onClick }: { contestant: Contestant; onClick?: () => void }) {
   return <button className={`player ${!contestant.name ? "emptyPlayer" : ""}`} onClick={onClick}><span>{contestant.seed}</span><i style={{ background: contestant.name ? contestant.accentColor : "#e8ecf2" }}>{contestant.imageUrl ? <img src={contestant.imageUrl} alt="" /> : initials(contestant.name)}</i><b>{contestant.name || `Add seed ${contestant.seed}`}<small>{contestant.details || (contestant.name ? "No details yet" : "Click to add entry")}</small></b><em>•••</em></button>;

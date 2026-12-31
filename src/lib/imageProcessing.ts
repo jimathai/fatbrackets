@@ -1,3 +1,5 @@
+import { imageHash } from "./imageHash";
+
 export type ProcessedImage = {
   blob: Blob;
   width: number;
@@ -6,12 +8,6 @@ export type ProcessedImage = {
 };
 
 type CropBox = { x: number; y: number; size: number };
-
-async function sha256(blob: Blob) {
-  const buffer = await blob.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
 
 async function renderProcessedImage(bitmap: ImageBitmap, crop: CropBox, size = 640): Promise<ProcessedImage> {
   const sourceSize = Math.max(1, Math.min(crop.size, bitmap.width, bitmap.height));
@@ -26,7 +22,7 @@ async function renderProcessedImage(bitmap: ImageBitmap, crop: CropBox, size = 6
   context.imageSmoothingQuality = "high";
   context.drawImage(bitmap, sourceX, sourceY, sourceSize, sourceSize, 0, 0, size, size);
   const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("Could not compress image.")), "image/webp", 0.82));
-  return { blob, width: size, height: size, hash: await sha256(blob) };
+  return { blob, width: size, height: size, hash: await imageHash(blob) };
 }
 
 export async function processContestantImage(file: File, size = 640): Promise<ProcessedImage> {

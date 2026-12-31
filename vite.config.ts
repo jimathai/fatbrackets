@@ -1,5 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const readOcrLanguage = () => readFileSync(createRequire(import.meta.url).resolve("@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz"));
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const BROWSER_HEADERS = {
@@ -56,6 +60,19 @@ async function fetchImage(raw: string, hops = 0): Promise<{ bytes: Uint8Array; t
 export default defineConfig({
   plugins: [
     react(),
+    {
+      name: "fatbrackets-local-ocr-language",
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url?.split("?")[0] !== "/ocr/eng.traineddata.gz") return next();
+          res.setHeader("Content-Type", "application/octet-stream");
+          res.end(readOcrLanguage());
+        });
+      },
+      generateBundle() {
+        this.emitFile({ type: "asset", fileName: "ocr/eng.traineddata.gz", source: readOcrLanguage() });
+      },
+    },
     {
       name: "fatbrackets-local-image-proxy",
       configureServer(server) {
